@@ -1,19 +1,24 @@
 # app/routes/api.py
-from flask import Blueprint, jsonify, request
+import logging
+from flask import Blueprint, jsonify, request, current_app
 from flask_login import login_required, current_user
 
 from ..services.tasas import TasasService
 
-
 api_bp = Blueprint('api', __name__)
+logger = logging.getLogger(__name__)
 
 
 @api_bp.route('/tasa-bcv')
 def tasa_bcv():
     try:
-        return jsonify({'success': True, 'tasa': TasasService.obtener_tasa_bcv()})
+        tasa = TasasService.obtener_tasa_bcv()
+        if tasa is None:
+            return jsonify({'success': False, 'error': 'Tasa no disponible'}), 503
+        return jsonify({'success': True, 'tasa': tasa})
     except Exception:
-        return jsonify({'success': False, 'tasa': 50.0})
+        logger.exception('Error consultando tasa BCV')
+        return jsonify({'success': False, 'error': 'Tasa no disponible'}), 503
 
 
 @api_bp.route('/tasa/actualizar', methods=['POST'])
@@ -25,7 +30,8 @@ def actualizar_tasa():
             TasasService.actualizar_tasa_oficial(current_user.id, force=True)
         return jsonify({'success': True, 'tasa': tasa})
     except Exception:
-        return jsonify({'success': False}), 500
+        logger.exception('Error actualizando tasa')
+        return jsonify({'success': False, 'error': 'No se pudo actualizar'}), 500
 
 
 @api_bp.route('/tasas/configurar', methods=['POST'])
@@ -63,9 +69,9 @@ def subcategorias():
     }
     return jsonify({'success': True, 'subcategorias': mapa.get(cat, [])})
 
+
 @api_bp.route('/marcas-por-categoria')
 def marcas_por_categoria():
-    from flask import request, jsonify
     from ..routes.user import _marcas_por_categoria
     categoria = request.args.get('categoria', '')
     return jsonify({
@@ -76,6 +82,5 @@ def marcas_por_categoria():
 
 @api_bp.route('/unidades-medida')
 def unidades_medida():
-    from flask import jsonify
     from ..routes.user import _unidades_medida
     return jsonify({'success': True, 'unidades': _unidades_medida()})

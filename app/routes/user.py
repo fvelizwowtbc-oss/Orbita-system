@@ -1,11 +1,14 @@
-﻿# app/routes/user.py
+# app/routes/user.py
 import os
+import logging
 from datetime import date, timedelta, datetime
+from decimal import Decimal, InvalidOperation
 
 from flask import (Blueprint, render_template, request, redirect, url_for,
-                   flash, jsonify, send_from_directory, current_app)
+                   flash, jsonify, send_from_directory, current_app, send_file)
 from flask_login import login_required, current_user
 from sqlalchemy import func
+from sqlalchemy.orm import aliased
 
 from ..extensions import db
 from ..models.producto import Producto
@@ -14,6 +17,9 @@ from ..models.cliente import Cliente
 from ..models.factura import FacturaCobrar
 from ..models.config import ConfigEmpresa
 from ..models.caja import CajaTurno
+from ..models.gasto import Gasto, CATEGORIAS_GASTOS, METODOS_PAGO
+from ..models.factura_proveedor import FacturaProveedor
+from ..models.cuota_cashea import CuotaCashea
 from ..services.tasas import TasasService
 from ..services.cashea import CasheaService
 from ..services.suscripciones import SuscripcionesService
@@ -22,10 +28,6 @@ from ..services.inventario import InventarioService
 from ..services.facturas import FacturasService
 from ..utils.decorators import user_required, check_limite_productos
 from ..utils.helpers import to_float, rango_meses_ultimos
-
-from ..models.gasto import Gasto, CATEGORIAS_GASTOS, METODOS_PAGO
-from ..models.factura_proveedor import FacturaProveedor
-from ..models.cuota_cashea import CuotaCashea
 from app.utils_tz import (
     rango_dia_caracas,
     rango_entre_caracas,
@@ -35,35 +37,56 @@ from app.utils_tz import (
     fmt_hora_caracas,
 )
 
+
+logger = logging.getLogger(__name__)
+
 user_bp = Blueprint('user', __name__)
 
 
+def _to_decimal(valor, default='0'):
+    try:
+        return Decimal(str(valor if valor is not None else default))
+    except (InvalidOperation, ValueError, TypeError):
+        return Decimal(default)
+
+
+def _to_float(valor, default=0.0):
+    try:
+        return float(valor if valor is not None else default)
+    except (ValueError, TypeError):
+        return default
+
+
+# ============================================================
+# BEFORE REQUEST
+# ============================================================
 @user_bp.before_request
 def before_request():
-    # ✅ Permitir descarga con token (no requiere login)
-    if request.endpoint == 'user.descargar_con_token':
+    RUTAS_PUBLICAS = {
+        'user.descargar_con_token',
+        'user.ver_factura',
+    }
+    if request.endpoint in RUTAS_PUBLICAS:
         return
 
-    # Para todas las demas rutas, exigir login + rol user
-    from flask_login import current_user
     if not current_user.is_authenticated:
         return redirect(url_for('auth.login', next=request.path))
 
-    # Verificar que sea un "user" (no vendedor) y este activo
     if not getattr(current_user, 'is_active', True):
         return redirect(url_for('auth.login'))
 
-    # Si es vendedor, redirigir a su panel
     if getattr(current_user, 'es_vendedor', False):
         return redirect(url_for('vendedor.dashboard'))
 
 
+# ============================================================
+# DASHBOARD
+# ============================================================
 @user_bp.route('/dashboard')
 def dashboard():
     uid = current_user.id
     TasasService.obtener_tasas(uid)
-    
-    # Stats básicas
+
     inicio_mes = date.today().replace(day=1)
     stats = {
         'total_productos': Producto.query.filter_by(usuario_id=uid, activo=True).count(),
@@ -80,15 +103,14 @@ def dashboard():
         ).count(),
         'ingresos_mes_usd': float(
             db.session.query(func.coalesce(func.sum(Venta.total_usd), 0))
-            .filter(Venta.usuario_id == uid, Venta.estado != 'cancelada', func.date(Venta.creado_en) >= inicio_mes)
+            .filter(Venta.usuario_id == uid, Venta.estado != 'cancelada',
+                    func.date(Venta.creado_en) >= inicio_mes)
             .scalar() or 0
         ),
     }
-    
-    # ✅ Cuotas Cashea pagadas HOY
-    from datetime import timedelta as _td
-    from ..models.cuota_cashea import CuotaCashea
+
     hoy_dash = date.today()
+
     cuotas_cashea_hoy_dash = CuotaCashea.query.filter(
         CuotaCashea.estado == 'pagada',
         CuotaCashea.fecha_pago == hoy_dash,
@@ -100,15 +122,13 @@ def dashboard():
 
     total_cuotas_cashea_hoy = sum(float(cu.monto_usd or 0) for cu in cuotas_cashea_hoy_dash)
 
-    # Alertas de bajo stock (hasta 6 productos)
     alertas_stock = Producto.query.filter(
         Producto.usuario_id == uid,
         Producto.activo.is_(True),
         Producto.stock_actual <= Producto.stock_minimo,
         Producto.stock_actual >= 0,
     ).order_by(Producto.stock_actual.asc()).limit(6).all()
-    
-    # ✅ TOP 5 CLIENTES MAS FRECUENTES (por monto gastado)
+
     top_clientes_query = db.session.query(
         Cliente.id,
         Cliente.nombre,
@@ -125,7 +145,7 @@ def dashboard():
     ).order_by(
         func.sum(Venta.total_usd).desc()
     ).limit(5).all()
-    
+
     top_clientes = []
     for row in top_clientes_query:
         top_clientes.append({
@@ -135,8 +155,7 @@ def dashboard():
             'compras': row.total_compras,
             'total': float(row.total_gastado or 0),
         })
-    
-    # Si no hay clientes con facturas, buscar "Consumidor Final" tambien
+
     if len(top_clientes) < 5:
         consumidor_final = db.session.query(
             func.count(Venta.id).label('total_compras'),
@@ -145,7 +164,7 @@ def dashboard():
             Venta.usuario_id == uid,
             Venta.cliente_id.is_(None),
         ).first()
-        
+
         if consumidor_final and consumidor_final.total_compras > 0:
             top_clientes.append({
                 'id': None,
@@ -156,11 +175,9 @@ def dashboard():
             })
             top_clientes.sort(key=lambda x: x['total'], reverse=True)
             top_clientes = top_clientes[:5]
-    
-    # ============ ALERTAS DE FACTURAS DE PROVEEDORES ============
-    from datetime import timedelta as _td
+
     hoy = date.today()
-    limite_alerta = hoy + _td(days=3)
+    limite_alerta = hoy + timedelta(days=3)
 
     facturas_por_vencer_dash = FacturaProveedor.query.filter(
         FacturaProveedor.usuario_id == uid,
@@ -212,6 +229,9 @@ def dashboard():
     )
 
 
+# ============================================================
+# INVENTARIO
+# ============================================================
 @user_bp.route('/inventario')
 def inventario():
     uid = current_user.id
@@ -258,7 +278,7 @@ def inventario():
 
     stats = {
         'total': len(productos),
-        'stock_total': sum(p.stock_actual or 0 for p in productos),
+        'stock_total': sum((p.stock_actual or 0) for p in productos),
         'valor_total': sum(p.valor_inventario_usd for p in productos),
         'stock_bajo': sum(1 for p in productos if p.stock_bajo),
     }
@@ -288,52 +308,60 @@ def crear_producto():
     except ValueError as e:
         db.session.rollback()
         flash(str(e), 'danger')
-    except Exception as e:
+    except Exception:
         db.session.rollback()
-        current_app.logger.error(f'Error creando producto: {e}')
-        flash(f'Error al agregar producto: {e}', 'danger')
+        logger.exception('Error creando producto')
+        flash('Error al agregar producto. Intenta de nuevo.', 'danger')
     return redirect(url_for('user.inventario'))
 
 
 @user_bp.route('/producto/<int:producto_id>/editar', methods=['POST'])
 def editar_producto(producto_id):
-    producto = Producto.query.filter_by(id=producto_id, usuario_id=current_user.id).first_or_404()
+    producto = Producto.query.filter_by(
+        id=producto_id, usuario_id=current_user.id
+    ).first_or_404()
     try:
         InventarioService.actualizar(
             producto, request.form, request.files,
             current_app.config['UPLOAD_FOLDER']
         )
         flash('Producto actualizado correctamente.', 'success')
-    except Exception as e:
+    except Exception:
         db.session.rollback()
-        current_app.logger.error(f'Error editando producto: {e}')
-        flash(f'Error al actualizar: {e}', 'danger')
+        logger.exception('Error editando producto')
+        flash('Error al actualizar. Intenta de nuevo.', 'danger')
     return redirect(url_for('user.inventario'))
 
 
 @user_bp.route('/producto/<int:producto_id>/eliminar', methods=['POST'])
 def eliminar_producto(producto_id):
-    producto = Producto.query.filter_by(id=producto_id, usuario_id=current_user.id).first_or_404()
-    
+    producto = Producto.query.filter_by(
+        id=producto_id, usuario_id=current_user.id
+    ).first_or_404()
+
     if producto.ventas.count() > 0:
         producto.activo = False
         producto.stock_actual = 0
         db.session.commit()
         flash(f'Producto "{producto.nombre}" desactivado (tiene ventas asociadas). '
-              'Ya no aparecera en el inventario ni en ventas.', 'info')
+              'Ya no aparecerá en el inventario ni en ventas.', 'info')
     else:
         from ..utils.images import eliminar_imagenes_producto
-        eliminar_imagenes_producto(current_user.id, producto.id, current_app.config['UPLOAD_FOLDER'])
+        eliminar_imagenes_producto(
+            current_user.id, producto.id, current_app.config['UPLOAD_FOLDER']
+        )
         db.session.delete(producto)
         db.session.commit()
         flash('Producto eliminado permanentemente.', 'success')
-    
+
     return redirect(url_for('user.inventario'))
 
 
 @user_bp.route('/producto/<int:producto_id>/reactivar', methods=['POST'])
 def reactivar_producto(producto_id):
-    producto = Producto.query.filter_by(id=producto_id, usuario_id=current_user.id).first_or_404()
+    producto = Producto.query.filter_by(
+        id=producto_id, usuario_id=current_user.id
+    ).first_or_404()
     producto.activo = True
     db.session.commit()
     flash(f'Producto "{producto.nombre}" reactivado.', 'success')
@@ -342,23 +370,37 @@ def reactivar_producto(producto_id):
 
 @user_bp.route('/producto/<int:producto_id>/ajustar-stock', methods=['POST'])
 def ajustar_stock(producto_id):
-    producto = Producto.query.filter_by(id=producto_id, usuario_id=current_user.id).first_or_404()
+    producto = Producto.query.filter_by(
+        id=producto_id, usuario_id=current_user.id
+    ).first_or_404()
     try:
         tipo = request.form.get('tipo_ajuste', '').strip()
-        cantidad = int(request.form.get('cantidad', 0))
+        raw = (request.form.get('cantidad') or '0').replace(',', '.').strip()
+        try:
+            cantidad = Decimal(raw or '0')
+        except InvalidOperation:
+            flash('Cantidad inválida.', 'danger')
+            return redirect(url_for('user.inventario'))
+
         if cantidad <= 0:
             flash('La cantidad debe ser mayor a 0.', 'danger')
             return redirect(url_for('user.inventario'))
+
         ok, resultado = InventarioService.ajustar_stock(producto, tipo, cantidad)
         if ok:
             flash(f'Stock ajustado. Nuevo stock: {resultado}', 'success')
         else:
             flash(resultado, 'danger')
-    except Exception as e:
-        flash(f'Error: {e}', 'danger')
+    except Exception:
+        db.session.rollback()
+        logger.exception('Error ajustando stock')
+        flash('Error al ajustar stock.', 'danger')
     return redirect(url_for('user.inventario'))
 
 
+# ============================================================
+# VENTAS
+# ============================================================
 @user_bp.route('/ventas')
 def ventas():
     uid = current_user.id
@@ -373,10 +415,12 @@ def ventas():
         .order_by(Venta.creado_en.desc()).limit(10).all()
 
     stats = {
-        'total_ventas': Venta.query.filter_by(usuario_id=uid).filter(Venta.estado != 'cancelada').count(),
+        'total_ventas': Venta.query.filter_by(usuario_id=uid)
+            .filter(Venta.estado != 'cancelada').count(),
         'ingresos_usd': float(
             db.session.query(func.coalesce(func.sum(Venta.total_usd), 0))
-            .filter(Venta.usuario_id == uid, Venta.estado != 'cancelada').scalar() or 0
+            .filter(Venta.usuario_id == uid, Venta.estado != 'cancelada')
+            .scalar() or 0
         ),
     }
 
@@ -389,7 +433,8 @@ def ventas():
         ).count(),
         'ingresos_usd': float(
             db.session.query(func.coalesce(func.sum(Venta.total_usd), 0))
-            .filter(Venta.usuario_id == uid, Venta.estado != 'cancelada', func.date(Venta.creado_en) >= inicio_mes)
+            .filter(Venta.usuario_id == uid, Venta.estado != 'cancelada',
+                    func.date(Venta.creado_en) >= inicio_mes)
             .scalar() or 0
         ),
     }
@@ -425,7 +470,7 @@ def procesar_venta():
     if limites['limite_ventas'] > 0 and ventas_mes >= limites['limite_ventas']:
         return jsonify({
             'success': False,
-            'error': f'Lí­mite de {limites["limite_ventas"]} ventas mensuales alcanzado. '
+            'error': f'Límite de {limites["limite_ventas"]} ventas mensuales alcanzado. '
                      'Adquiere el plan VIP.'
         }), 403
 
@@ -441,16 +486,23 @@ def procesar_venta():
             cashea_data = {
                 'porcentaje_inicial': int(data.get('cashea_porcentaje_inicial', 0)),
                 'num_cuotas': int(data.get('cashea_num_cuotas', 3)),
-                'nombre_comprador': data.get('cashea_nombre_comprador', '').strip(),
-                'cedula': data.get('cashea_cedula', '').strip(),
-                'telefono': data.get('cashea_telefono', '').strip(),
+                'nombre_comprador': (data.get('cashea_nombre_comprador') or '').strip(),
+                'cedula': (data.get('cashea_cedula') or '').strip(),
+                'telefono': (data.get('cashea_telefono') or '').strip(),
                 'tipo': data.get('cashea_tipo', 'normal'),
             }
 
-            if not cashea_data['nombre_comprador'] or not cashea_data['cedula'] or not cashea_data['telefono']:
+            if not cashea_data['nombre_comprador'] or not cashea_data['cedula'] \
+                    or not cashea_data['telefono']:
                 return jsonify({
                     'success': False,
-                    'error': 'Cashea requiere nombre, cedula y telefono del comprador'
+                    'error': 'Cashea requiere nombre, cédula y teléfono del comprador'
+                }), 400
+
+            if cashea_data['num_cuotas'] not in (3, 6, 9, 12):
+                return jsonify({
+                    'success': False,
+                    'error': 'Número de cuotas inválido (3, 6, 9 o 12)'
                 }), 400
 
         resultado = VentasService.procesar(uid, data)
@@ -470,9 +522,6 @@ def procesar_venta():
             venta_id = resultado['ventas'][0].get('venta_id')
 
         if es_cashea and cashea_data:
-            from ..models.factura import FacturaCobrar
-            from ..models.cliente import Cliente
-
             cliente_cashea = None
             if cashea_data['cedula']:
                 cliente_cashea = Cliente.query.filter_by(
@@ -526,11 +575,11 @@ def procesar_venta():
                     venta_id=ventas_factura[0].id if ventas_factura else None,
                     cliente_id=cliente_cashea.id,
                     cliente_nombre=cashea_data['nombre_comprador'],
-                    tipo_venta='cashea', # ✅ AQUÍ ESTÁ LA CORRECCIÓN
+                    tipo_venta='cashea',
                     total_usd=float(resultado['total_usd']),
                     total_ves=float(resultado['total_ves']),
                     saldo_usd=resumen_cashea['saldo'],
-                    saldo_ves=resumen_cashea['saldo'] * float(tasas.oficial or 0),
+                    saldo_ves=resumen_cashea['saldo'] * float(tasas.get('oficial') or 0),
                     estado='pendiente',
                     nro_factura=resultado['nro_factura'],
                 )
@@ -558,7 +607,8 @@ def procesar_venta():
                 resumen_cashea['saldo'],
             )
 
-            db.session.commit()
+        # ✅ COMMIT ÚNICO Y ATÓMICO (VentasService.procesar ya no hace commit)
+        db.session.commit()
 
         return jsonify({
             'success': True,
@@ -572,12 +622,17 @@ def procesar_venta():
             'tipo_venta': resultado['tipo_venta'],
         })
     except VentaError as e:
+        db.session.rollback()
         return jsonify({'success': False, 'error': str(e)}), 400
-    except Exception as e:
-        current_app.logger.exception('Error en procesar_venta')
+    except Exception:
+        db.session.rollback()
+        logger.exception('Error en procesar_venta')
         return jsonify({'success': False, 'error': 'Error interno del servidor'}), 500
 
 
+# ============================================================
+# FACTURAS
+# ============================================================
 @user_bp.route('/facturas')
 def facturas():
     uid = current_user.id
@@ -585,8 +640,6 @@ def facturas():
     buscar = request.args.get('buscar', '').strip()
 
     query = FacturaCobrar.query.filter_by(usuario_id=uid)
-
-    # ✅ Excluir facturas Cashea del listado normal
     query = query.filter(FacturaCobrar.tipo_venta != 'cashea')
     if filtro == 'contado':
         query = query.filter_by(tipo_venta='contado')
@@ -612,13 +665,15 @@ def facturas():
 
 @user_bp.route('/factura/<int:factura_id>/abonar', methods=['POST'])
 def abonar_factura(factura_id):
-    factura = FacturaCobrar.query.filter_by(id=factura_id, usuario_id=current_user.id).first_or_404()
+    factura = FacturaCobrar.query.filter_by(
+        id=factura_id, usuario_id=current_user.id
+    ).first_or_404()
     filtro = request.args.get('filtro', 'todas')
 
     try:
-        monto_usd = float(request.form.get('monto_usd', 0) or 0)
-        monto_ves = float(request.form.get('monto_ves', 0) or 0)
-        tasa_usada = float(request.form.get('tasa_usada', 36) or 36)
+        monto_usd = float((request.form.get('monto_usd') or '0').replace(',', '.'))
+        monto_ves = float((request.form.get('monto_ves') or '0').replace(',', '.'))
+        tasa_usada = float((request.form.get('tasa_usada') or '36').replace(',', '.'))
     except ValueError:
         flash('Montos inválidos', 'danger')
         return redirect(url_for('user.facturas', filtro=filtro))
@@ -633,8 +688,7 @@ def abonar_factura(factura_id):
         request.form.get('notas', ''),
     )
     flash('Pago registrado correctamente.' if ok else err, 'success' if ok else 'danger')
-    
-    # ✅ Redirigir de vuelta a la vista correcta
+
     if filtro == 'cashea':
         return redirect(url_for('user.cashea_listado'))
     return redirect(url_for('user.facturas', filtro=filtro))
@@ -642,10 +696,21 @@ def abonar_factura(factura_id):
 
 @user_bp.route('/factura/ver/<path:filename>')
 def ver_factura(filename):
+    uid = current_user.id if current_user.is_authenticated else 0
+    if uid:
+        if not filename.startswith(f'{uid}_') and not filename.startswith(f'factura_{uid}_'):
+            nro = filename.replace('.html', '').replace('-', '/')
+            existe = Venta.query.filter_by(usuario_id=uid, nro_factura=nro).first()
+            if not existe:
+                return 'Factura no encontrada', 404
+
     facturas_dir = current_app.config.get("FACTURAS_DIR", "facturas")
     return send_from_directory(facturas_dir, filename)
 
 
+# ============================================================
+# CLIENTES
+# ============================================================
 @user_bp.route('/clientes', methods=['GET', 'POST'])
 def clientes():
     uid = current_user.id
@@ -696,13 +761,16 @@ def eliminar_cliente(cliente_id):
     return redirect(url_for('user.clientes'))
 
 
+# ============================================================
+# REPORTES
+# ============================================================
 @user_bp.route('/reportes')
 def reportes():
     uid = current_user.id
-    
+
     fecha_desde_str = request.args.get('fecha_desde', '')
     fecha_hasta_str = request.args.get('fecha_hasta', '')
-    
+
     hoy = date.today()
     if not fecha_desde_str:
         fecha_desde = hoy
@@ -711,7 +779,7 @@ def reportes():
             fecha_desde = datetime.strptime(fecha_desde_str, '%Y-%m-%d').date()
         except ValueError:
             fecha_desde = hoy
-    
+
     if not fecha_hasta_str:
         fecha_hasta = hoy
     else:
@@ -719,55 +787,53 @@ def reportes():
             fecha_hasta = datetime.strptime(fecha_hasta_str, '%Y-%m-%d').date()
         except ValueError:
             fecha_hasta = hoy
-    
+
     rango_inicio_utc, rango_fin_utc = rango_entre_caracas(fecha_desde, fecha_hasta)
 
     try:
-        tasa_bcv = float(TasasService.obtener_tasa_bcv())
+        tasa_bcv = float(TasasService.obtener_tasa_bcv() or 0)
     except Exception:
-        tasa_bcv = 50.0
-    
+        tasa_bcv = 0.0
+
     ventas_rango = Venta.query.filter(
         Venta.usuario_id == uid,
         Venta.estado != 'cancelada',
         Venta.creado_en >= rango_inicio_utc,
         Venta.creado_en <= rango_fin_utc,
     ).order_by(Venta.creado_en.desc()).all()
-    
+
     total_usd = sum(float(v.total_usd or 0) for v in ventas_rango)
     total_unidades = sum(int(v.cantidad or 0) for v in ventas_rango)
     num_ventas = len(ventas_rango)
-    
+
     ganancia_usd = 0
     for v in ventas_rango:
         if v.producto:
             costo = float(v.producto.precio_costo_usd or 0)
             precio = float(v.precio_usd or 0)
             ganancia_usd += (precio - costo) * int(v.cantidad or 0)
-    
+
     total_bs = total_usd * tasa_bcv
     ganancia_bs = ganancia_usd * tasa_bcv
-    
-    try:
-        from ..models.cuota_cashea import CuotaCashea as _CC_Rep
-        from ..models.factura import FacturaCobrar as _FC_Rep
 
-        _cashea_rango = _CC_Rep.query.filter(
-            _CC_Rep.estado == 'pagada',
-            _CC_Rep.fecha_pago >= fecha_desde,
-            _CC_Rep.fecha_pago <= fecha_hasta,
+    try:
+        _cashea_rango = CuotaCashea.query.filter(
+            CuotaCashea.estado == 'pagada',
+            CuotaCashea.fecha_pago >= fecha_desde,
+            CuotaCashea.fecha_pago <= fecha_hasta,
         ).join(
-            _FC_Rep, _CC_Rep.factura_id == _FC_Rep.id
+            FacturaCobrar, CuotaCashea.factura_id == FacturaCobrar.id
         ).filter(
-            _FC_Rep.usuario_id == uid,
+            FacturaCobrar.usuario_id == uid,
         ).all()
 
         total_cuotas_cashea_hoy = sum(float(c.monto_usd or 0) for c in _cashea_rango)
         num_cuotas_cashea = len(_cashea_rango)
-    except Exception as _e_cashea:
+    except Exception:
+        logger.exception('Error calculando cuotas Cashea en reportes')
         total_cuotas_cashea_hoy = 0
         num_cuotas_cashea = 0
-    
+
     resumen = {
         'fecha_desde': fecha_desde.strftime('%d/%m/%Y'),
         'fecha_hasta': fecha_hasta.strftime('%d/%m/%Y'),
@@ -783,7 +849,7 @@ def reportes():
         'cuotas_cashea_bs': round(total_cuotas_cashea_hoy * tasa_bcv, 2),
         'num_cuotas_cashea': num_cuotas_cashea,
     }
-    
+
     ventas_por_dia_query = db.session.query(
         db.func.date(Venta.creado_en).label('dia'),
         db.func.count().label('cantidad_ventas'),
@@ -795,14 +861,31 @@ def reportes():
         Venta.creado_en >= rango_inicio_utc,
         Venta.creado_en <= rango_fin_utc,
     ).group_by('dia').order_by('dia').all()
-    
+
+    gastos_por_dia_query = db.session.query(
+        Gasto.fecha.label('dia'),
+        db.func.coalesce(db.func.sum(Gasto.monto_usd), 0).label('total'),
+    ).filter(
+        Gasto.usuario_id == uid,
+        Gasto.fecha >= fecha_desde,
+        Gasto.fecha <= fecha_hasta,
+    ).group_by(Gasto.fecha).all()
+    gastos_por_dia = {str(r.dia): float(r.total or 0) for r in gastos_por_dia_query}
+
+    ventas_por_dia_dict = {}
+    for v in ventas_rango:
+        key = str(v.creado_en.date())
+        ventas_por_dia_dict.setdefault(key, []).append(v)
+
     ventas_por_dia = []
     total_ganancia_neta_rango = 0
     total_gastos_rango_dias = 0
 
     for row in ventas_por_dia_query:
         dia = row.dia
-        ventas_dia = [v for v in ventas_rango if str(v.creado_en.date()) == str(dia)]
+        dia_key = str(dia)
+        ventas_dia = ventas_por_dia_dict.get(dia_key, [])
+
         ganancia_dia = 0
         for v in ventas_dia:
             if v.producto:
@@ -810,12 +893,7 @@ def reportes():
                 precio = float(v.precio_usd or 0)
                 ganancia_dia += (precio - costo) * int(v.cantidad or 0)
 
-        gastos_dia = Gasto.query.filter(
-            Gasto.usuario_id == uid,
-            Gasto.fecha == dia,
-        ).all()
-        total_gastos_dia = sum(float(g.monto_usd or 0) for g in gastos_dia)
-
+        total_gastos_dia = gastos_por_dia.get(dia_key, 0)
         ganancia_neta_dia = ganancia_dia - total_gastos_dia
 
         total_ganancia_neta_rango += ganancia_neta_dia
@@ -835,7 +913,7 @@ def reportes():
             'ganancia_neta_usd': round(ganancia_neta_dia, 2),
             'ganancia_neta_bs': round(ganancia_neta_dia * tasa_bcv, 2),
         })
-    
+
     top_productos = db.session.query(
         Producto.nombre,
         Producto.codigo,
@@ -849,9 +927,9 @@ def reportes():
     ).group_by(Producto.id, Producto.nombre, Producto.codigo).order_by(
         db.func.sum(Venta.cantidad).desc()
     ).limit(10).all()
-    
+
     top_productos = [dict(r._mapping) for r in top_productos]
-    
+
     ventas_categoria = db.session.query(
         Producto.categoria,
         db.func.count().label('cantidad'),
@@ -862,9 +940,9 @@ def reportes():
         Venta.creado_en >= rango_inicio_utc,
         Venta.creado_en <= rango_fin_utc,
     ).group_by(Producto.categoria).order_by(db.func.count().desc()).all()
-    
+
     ventas_categoria = [dict(r._mapping) for r in ventas_categoria]
-    
+
     gastos_rango = Gasto.query.filter(
         Gasto.usuario_id == uid,
         Gasto.fecha >= fecha_desde,
@@ -892,7 +970,6 @@ def reportes():
     total_facturas_prov_rango = sum(float(f.monto_usd or 0) for f in facturas_prov_rango)
     num_facturas_prov_rango = len(facturas_prov_rango)
 
-    from datetime import timedelta as _td
     facturas_por_vencer = FacturaProveedor.query.filter(
         FacturaProveedor.usuario_id == uid,
         FacturaProveedor.estado == 'pendiente',
@@ -910,20 +987,21 @@ def reportes():
     ).filter(Venta.usuario_id == uid, Venta.estado != 'cancelada').group_by('mes').order_by(
         db.func.to_char(Venta.creado_en, 'YYYY-MM').desc()
     ).limit(12).all()
-    
+
     ventas_por_mes = [dict(r._mapping) for r in ventas_por_mes]
-    
+
     stats = {
         'total_productos': Producto.query.filter_by(usuario_id=uid, activo=True).count(),
         'stock_total': db.session.query(db.func.coalesce(db.func.sum(Producto.stock_actual), 0))
             .filter_by(usuario_id=uid, activo=True).scalar(),
-        'total_ventas': Venta.query.filter_by(usuario_id=uid).filter(Venta.estado != 'cancelada').count(),
+        'total_ventas': Venta.query.filter_by(usuario_id=uid)
+            .filter(Venta.estado != 'cancelada').count(),
         'ingresos_totales': float(
             db.session.query(db.func.coalesce(db.func.sum(Venta.total_usd), 0))
             .filter(Venta.usuario_id == uid, Venta.estado != 'cancelada').scalar() or 0
         ),
     }
-    
+
     resumen['ganancia_neta_usd'] = round(total_ganancia_neta_rango, 2)
     resumen['ganancia_neta_bs'] = round(total_ganancia_neta_rango * tasa_bcv, 2)
     resumen['gastos_rango_dias_usd'] = round(total_gastos_rango_dias, 2)
@@ -952,16 +1030,16 @@ def reportes():
     )
 
 
-# ============ EXCEL ============
+# ============================================================
+# EXCEL
+# ============================================================
 @user_bp.route('/inventario/exportar-excel')
 @login_required
 def exportar_excel():
     from ..services.inventario_excel import InventarioExcelService
-    from flask import send_file
 
     uid = current_user.id
     productos = Producto.query.filter_by(usuario_id=uid).order_by(Producto.nombre).all()
-
     output = InventarioExcelService.exportar(productos)
 
     filename = f'inventario_{datetime.now().strftime("%Y%m%d_%H%M%S")}.xlsx'
@@ -972,52 +1050,59 @@ def exportar_excel():
         mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     )
 
-# ============================================================
-# DESCARGA CON TOKEN (para pywebview)
-# ============================================================
-import secrets
-from datetime import timedelta
 
-_tokens_excel_descarga = {}
-
+# ============================================================
+# TOKENS DE DESCARGA (en BD)
+# ============================================================
 @user_bp.route('/inventario/generar-token-excel', methods=['POST'])
 @login_required
 def generar_token_excel():
-    token = secrets.token_urlsafe(32)
-    _tokens_excel_descarga[token] = {
-        'usuario_id': current_user.id,
-        'tipo': 'inventario',
-        'expira': datetime.utcnow() + timedelta(minutes=10),
-    }
+    from ..models.token_descarga import TokenDescarga
+    import secrets as _secrets
+    token = _secrets.token_urlsafe(32)
+    db.session.add(TokenDescarga(
+        token=token,
+        usuario_id=current_user.id,
+        tipo='inventario',
+        expira=datetime.utcnow() + timedelta(minutes=10),
+    ))
+    db.session.commit()
     return jsonify({'success': True, 'token': token})
 
 
 @user_bp.route('/inventario/generar-token-plantilla', methods=['POST'])
 @login_required
 def generar_token_plantilla():
-    token = secrets.token_urlsafe(32)
-    _tokens_excel_descarga[token] = {
-        'usuario_id': current_user.id,
-        'tipo': 'plantilla',
-        'expira': datetime.utcnow() + timedelta(minutes=10),
-    }
+    from ..models.token_descarga import TokenDescarga
+    import secrets as _secrets
+    token = _secrets.token_urlsafe(32)
+    db.session.add(TokenDescarga(
+        token=token,
+        usuario_id=current_user.id,
+        tipo='plantilla',
+        expira=datetime.utcnow() + timedelta(minutes=10),
+    ))
+    db.session.commit()
     return jsonify({'success': True, 'token': token})
 
 
 @user_bp.route('/inventario/descargar-con-token/<token>')
 def descargar_con_token(token):
+    from ..models.token_descarga import TokenDescarga
     from ..services.inventario_excel import InventarioExcelService
-    from flask import send_file
 
-    data = _tokens_excel_descarga.pop(token, None)
-    if not data:
-        return 'Token invalido o ya usado', 403
-
-    if datetime.utcnow() > data['expira']:
+    registro = TokenDescarga.query.filter_by(token=token).first()
+    if not registro:
+        return 'Token inválido o ya usado', 403
+    if datetime.utcnow() > registro.expira:
+        db.session.delete(registro)
+        db.session.commit()
         return 'Token expirado', 403
 
-    uid = data['usuario_id']
-    tipo = data.get('tipo', 'inventario')
+    uid = registro.usuario_id
+    tipo = registro.tipo
+    db.session.delete(registro)
+    db.session.commit()
 
     if tipo == 'plantilla':
         output = InventarioExcelService.plantilla()
@@ -1039,10 +1124,8 @@ def descargar_con_token(token):
 @login_required
 def plantilla_excel():
     from ..services.inventario_excel import InventarioExcelService
-    from flask import send_file
 
     output = InventarioExcelService.plantilla()
-
     return send_file(
         output,
         as_attachment=True,
@@ -1075,24 +1158,28 @@ def importar_excel():
             f'{resultado["omitidos"]} omitidos'
         )
         if resultado['variantes_agregadas'] or resultado['variantes_actualizadas']:
-            msg += f' | Variantes: {resultado["variantes_agregadas"]} nuevas, {resultado["variantes_actualizadas"]} actualizadas'
+            msg += (f' | Variantes: {resultado["variantes_agregadas"]} nuevas, '
+                    f'{resultado["variantes_actualizadas"]} actualizadas')
         if resultado['errores']:
             msg += f' | ⚠️ {len(resultado["errores"])} errores'
             for err_msg in resultado['errores'][:5]:
                 flash(err_msg, 'warning')
         flash(msg, 'success')
-    except Exception as e:
+    except Exception:
         db.session.rollback()
-        current_app.logger.exception('Error importando Excel')
-        flash(f'Error al importar: {e}', 'danger')
+        logger.exception('Error importando Excel')
+        flash('Error al importar. Revisa el formato del archivo.', 'danger')
 
     return redirect(url_for('user.inventario'))
 
 
+# ============================================================
+# CATÁLOGOS
+# ============================================================
 def _categorias_predefinidas():
-    return ['Carniceria', 'Charcuteria', 'Repuestos Moto', 'Electrónica', 'Hogar', 'Ropa', 'Herramientas',
-            'Automotriz', 'Oficina', 'Alimentos', 'Bebidas', 'Juguetes',
-            'Deportes', 'Salud y Belleza', 'Libros', 'Construcción',
+    return ['Carniceria', 'Charcuteria', 'Repuestos Moto', 'Electrónica', 'Hogar',
+            'Ropa', 'Herramientas', 'Automotriz', 'Oficina', 'Alimentos', 'Bebidas',
+            'Juguetes', 'Deportes', 'Salud y Belleza', 'Libros', 'Construcción',
             'Farmacia', 'Otros']
 
 
@@ -1145,26 +1232,33 @@ def _unidades_medida():
     return ['Unidad', 'Caja', 'Paquete', 'Docena', 'Metro', 'Centímetro',
             'Kilogramo', 'Gramo', 'Litro', 'Mililitro', 'Galón', 'Rollo',
             'Par', 'Juego', 'Kit']
-                   
+
+
+# ============================================================
+# PRODUCTO DATOS (AJAX)
+# ============================================================
 @user_bp.route('/producto/<int:producto_id>/datos')
 def producto_datos(producto_id):
-    from flask import jsonify
     from ..models.producto import ProductoVariante
-    
-    p = Producto.query.filter_by(id=producto_id, usuario_id=current_user.id).first_or_404()
-    
+
+    p = Producto.query.filter_by(
+        id=producto_id, usuario_id=current_user.id
+    ).first_or_404()
+
     variantes = []
-    for v in ProductoVariante.query.filter_by(producto_id=p.id, activo=True).order_by(ProductoVariante.id).all():
+    for v in ProductoVariante.query.filter_by(
+        producto_id=p.id, activo=True
+    ).order_by(ProductoVariante.id).all():
         variantes.append({
             'id': v.id,
             'nombre': v.nombre,
             'codigo': v.codigo or '',
-            'stock_actual': v.stock_actual or 0,
-            'stock_minimo': v.stock_minimo or 0,
+            'stock_actual': float(v.stock_actual or 0),
+            'stock_minimo': float(v.stock_minimo or 0),
             'precio_costo_usd': float(v.precio_costo_usd or 0),
             'precio_venta_usd': float(v.precio_venta_usd or 0),
         })
-    
+
     return jsonify({
         'id': p.id,
         'nombre': p.nombre,
@@ -1179,8 +1273,8 @@ def producto_datos(producto_id):
         'precio_costo_usd': float(p.precio_costo_usd or 0),
         'precio_venta_usd': float(p.precio_venta_usd or 0),
         'margen_ganancia': float(p.margen_ganancia or 0),
-        'stock_actual': p.stock_actual,
-        'stock_minimo': p.stock_minimo,
+        'stock_actual': float(p.stock_actual or 0),
+        'stock_minimo': float(p.stock_minimo or 0),
         'ubicacion': p.ubicacion,
         'impuesto': float(p.impuesto or 16),
         'observaciones': p.observaciones,
@@ -1191,23 +1285,23 @@ def producto_datos(producto_id):
     })
 
 
+# ============================================================
+# VER FACTURA MODAL (definición única)
+# ============================================================
 @user_bp.route('/factura/<int:factura_id>/ver-modal')
 def ver_factura_modal(factura_id):
-    from ..models.factura import FacturaCobrar
-    from ..models.venta import Venta
-    from ..services.facturas import FacturasService
-    from ..services.tasas import TasasService
-    
-    factura = FacturaCobrar.query.filter_by(id=factura_id, usuario_id=current_user.id).first_or_404()
-    
-    # Traer todas las ventas de esa factura
-    ventas = Venta.query.filter_by(nro_factura=factura.nro_factura, usuario_id=current_user.id).all()
-    
-    # Traer configuración y tasas
+    factura = FacturaCobrar.query.filter_by(
+        id=factura_id, usuario_id=current_user.id
+    ).first_or_404()
+
+    ventas = Venta.query.filter_by(
+        nro_factura=factura.nro_factura, usuario_id=current_user.id
+    ).all()
+
     config = FacturasService.obtener_config_empresa(current_user.id)
     tasas = TasasService.obtener_tasas(current_user.id)
-    tasa_activa = float(tasas.get(tasas.get('activa', 'oficial'), 0))
-    
+    tasa_activa = float(tasas.get(tasas.get('activa', 'oficial'), 0) or 0)
+
     return render_template('user/factura_template.html',
         factura=factura,
         ventas=ventas,
@@ -1217,43 +1311,25 @@ def ver_factura_modal(factura_id):
         vendedor_nombre=current_user.nombre
     )
 
-def ver_factura_modal(factura_id):
-    from ..models.factura import FacturaCobrar
-    from ..models.venta import Venta
-    from ..services.facturas import FacturasService
-    from ..services.tasas import TasasService
-    
-    factura = FacturaCobrar.query.filter_by(id=factura_id, usuario_id=current_user.id).first_or_404()
-    ventas = Venta.query.filter_by(nro_factura=factura.nro_factura, usuario_id=current_user.id).all()
-    
-    config = FacturasService.obtener_config_empresa(current_user.id)
-    tasas = TasasService.obtener_tasas(current_user.id)
-    tasa_activa = float(tasas.get(tasas.get('activa', 'oficial'), 0))
-    
-    return render_template('user/factura_template.html',
-        factura=factura,
-        ventas=ventas,
-        config=config,
-        tasas=tasas,
-        tasa_activa=tasa_activa,
-        vendedor_nombre=current_user.nombre
-    )
 
+# ============================================================
+# CAMBIAR MODO TASA
+# ============================================================
 @user_bp.route('/cambiar-modo-tasa', methods=['POST'])
 def cambiar_modo_tasa_route():
     try:
         data = request.get_json() or {}
         modo = data.get('modo', 'auto')
         tasa_manual = data.get('tasa_manual')
-        
+
         if tasa_manual is not None:
             try:
                 tasa_manual = float(tasa_manual)
             except (ValueError, TypeError):
-                return jsonify({'success': False, 'error': 'Tasa invalida'})
-        
+                return jsonify({'success': False, 'error': 'Tasa inválida'})
+
         ok, err = TasasService.cambiar_modo_tasa(current_user.id, modo, tasa_manual)
-        
+
         if ok:
             tasas = TasasService.obtener_tasas(current_user.id)
             return jsonify({
@@ -1262,10 +1338,11 @@ def cambiar_modo_tasa_route():
                 'tasa_activa': tasas['oficial'],
                 'fuente': tasas['fuente_oficial'],
             })
-        else:
-            return jsonify({'success': False, 'error': err})
-    except Exception as e:
-        return jsonify({'success': False, 'error': str(e)}), 500
+        return jsonify({'success': False, 'error': err})
+    except Exception:
+        logger.exception('Error cambiando modo de tasa')
+        return jsonify({'success': False, 'error': 'Error interno'}), 500
+
 
 # ============================================================
 # IMPRIMIR TICKET (POS-58)
@@ -1274,7 +1351,6 @@ def cambiar_modo_tasa_route():
 @login_required
 def imprimir_ticket_venta(venta_id):
     from ..services.tickets import TicketsService
-    from ..services.facturas import FacturasService
 
     uid = current_user.id
 
@@ -1314,11 +1390,10 @@ def imprimir_ticket_venta(venta_id):
         'cliente_nombre': venta_ref.cliente_nombre,
         'metodo_pago': venta_ref.metodo_pago,
         'total_usd': total_usd,
-        'tasa_bcv': float(venta_ref.tasa_oficial or 50),
+        'tasa_bcv': float(venta_ref.tasa_oficial or 0),
         'productos': productos,
     }
 
-    nombre_impresora = 'POS-58'
     if isinstance(config, dict):
         nombre_impresora = config.get('nombre_impresora') or 'POS-58'
     else:
@@ -1332,15 +1407,13 @@ def imprimir_ticket_venta(venta_id):
 
     if exito:
         return jsonify({'success': True, 'message': 'Ticket impreso'})
-    else:
-        return jsonify({'success': False, 'error': error}), 500
+    return jsonify({'success': False, 'error': error}), 500
 
 
 @user_bp.route('/ventas/<int:venta_id>/ticket-preview', methods=['GET'])
 @login_required
 def ticket_preview(venta_id):
     from ..services.tickets import TicketsService
-    from ..services.facturas import FacturasService
 
     uid = current_user.id
     venta = Venta.query.filter_by(id=venta_id, usuario_id=uid).first()
@@ -1364,7 +1437,7 @@ def ticket_preview(venta_id):
         'cliente_nombre': venta.cliente_nombre,
         'metodo_pago': venta.metodo_pago,
         'total_usd': float(venta.total_usd or 0),
-        'tasa_bcv': float(venta.tasa_oficial or 50),
+        'tasa_bcv': float(venta.tasa_oficial or 0),
         'productos': [{
             'nombre': venta.producto.nombre if venta.producto else 'Producto',
             'cantidad': venta.cantidad,
@@ -1372,11 +1445,14 @@ def ticket_preview(venta_id):
         }],
     }
 
-    texto = TicketsService.generar_texto_ticket(venta_data, empresa, vendedor_nombre=current_user.nombre)
+    texto = TicketsService.generar_texto_ticket(
+        venta_data, empresa, vendedor_nombre=current_user.nombre
+    )
     return jsonify({'success': True, 'ticket': texto})
 
+
 # ============================================================
-# CONFIGURAR PIN DE CANCELACION (solo VIP)
+# PIN DE CANCELACIÓN
 # ============================================================
 @user_bp.route('/perfil/pin', methods=['POST'])
 @login_required
@@ -1385,11 +1461,11 @@ def configurar_pin_cancelacion():
         return jsonify({'success': False, 'error': 'Solo el VIP puede configurar el PIN'}), 403
 
     data = request.get_json() or {}
-    pin = data.get('pin', '').strip()
-    pin_confirm = data.get('pin_confirm', '').strip()
+    pin = (data.get('pin') or '').strip()
+    pin_confirm = (data.get('pin_confirm') or '').strip()
 
     if not pin.isdigit() or len(pin) != 6:
-        return jsonify({'success': False, 'error': 'El PIN debe tener exactamente 6 digitos'}), 400
+        return jsonify({'success': False, 'error': 'El PIN debe tener exactamente 6 dígitos'}), 400
 
     if pin != pin_confirm:
         return jsonify({'success': False, 'error': 'Los PINes no coinciden'}), 400
@@ -1398,9 +1474,10 @@ def configurar_pin_cancelacion():
         current_user.set_pin_cancelacion(pin)
         db.session.commit()
         return jsonify({'success': True, 'message': 'PIN configurado correctamente'})
-    except Exception as e:
+    except Exception:
         db.session.rollback()
-        return jsonify({'success': False, 'error': str(e)}), 500
+        logger.exception('Error configurando PIN')
+        return jsonify({'success': False, 'error': 'Error al guardar PIN'}), 500
 
 
 # ============================================================
@@ -1413,11 +1490,11 @@ def cancelar_factura(nro_factura):
         return jsonify({'success': False, 'error': 'Los vendedores deben usar la ruta de vendedor'}), 403
 
     data = request.get_json() or {}
-    pin = data.get('pin', '').strip()
-    motivo = data.get('motivo', '').strip()[:500]
+    pin = (data.get('pin') or '').strip()
+    motivo = (data.get('motivo') or '').strip()[:500]
 
     if not current_user.tiene_pin_cancelacion:
-        return jsonify({'success': False, 'error': 'No has configurado un PIN de cancelacion'}), 400
+        return jsonify({'success': False, 'error': 'No has configurado un PIN de cancelación'}), 400
 
     if not current_user.check_pin_cancelacion(pin):
         return jsonify({'success': False, 'error': 'PIN incorrecto'}), 401
@@ -1431,29 +1508,36 @@ def cancelar_factura(nro_factura):
         return jsonify({'success': False, 'error': 'Factura no encontrada'}), 404
 
     if all(v.estado == 'cancelada' for v in ventas):
-        return jsonify({'success': False, 'error': 'Esta factura ya esta cancelada'}), 400
+        return jsonify({'success': False, 'error': 'Esta factura ya está cancelada'}), 400
 
-    from datetime import datetime, timedelta
     ahora = datetime.utcnow()
     for v in ventas:
         if v.creado_en and (ahora - v.creado_en) > timedelta(days=3):
             return jsonify({
                 'success': False,
-                'error': 'Solo se pueden cancelar facturas de los ultimos 3 dias'
+                'error': 'Solo se pueden cancelar facturas de los últimos 3 días'
             }), 400
 
     for v in ventas:
+        cantidad = Decimal(str(v.cantidad or 0))
+
         if v.producto:
             try:
-                v.producto.stock_actual = (v.producto.stock_actual or 0) + int(v.cantidad or 0)
+                actual = Decimal(str(v.producto.stock_actual or 0))
+                v.producto.stock_actual = actual + cantidad
             except Exception:
-                pass
+                logger.exception(
+                    'Error restaurando stock producto %s', v.producto_id
+                )
 
-        if v.variante:
+        if getattr(v, 'variante', None):
             try:
-                v.variante.stock_actual = (v.variante.stock_actual or 0) + int(v.cantidad or 0)
+                actual_v = Decimal(str(v.variante.stock_actual or 0))
+                v.variante.stock_actual = actual_v + cantidad
             except Exception:
-                pass
+                logger.exception(
+                    'Error restaurando stock variante %s', v.variante_id
+                )
 
         v.estado = 'cancelada'
         v.cancelado_en = ahora
@@ -1461,7 +1545,6 @@ def cancelar_factura(nro_factura):
         v.motivo_cancelacion = motivo
 
     try:
-        from ..models.factura import FacturaCobrar
         facturas_cobrar = FacturaCobrar.query.filter_by(
             nro_factura=nro_factura,
             usuario_id=current_user.id,
@@ -1470,8 +1553,8 @@ def cancelar_factura(nro_factura):
             fc.estado = 'cancelada'
             fc.saldo_usd = 0
             fc.saldo_ves = 0
-    except Exception as e:
-        current_app.logger.exception('Error cancelando FacturaCobrar')
+    except Exception:
+        logger.exception('Error cancelando FacturaCobrar')
 
     db.session.commit()
 
@@ -1480,19 +1563,13 @@ def cancelar_factura(nro_factura):
         'message': f'Factura cancelada ({len(ventas)} items)'
     })
 
+
 # ============================================================
 # GASTOS
 # ============================================================
-from ..models.gasto import Gasto, CATEGORIAS_GASTOS, METODOS_PAGO
-from ..models.factura_proveedor import FacturaProveedor
-from ..models.cuota_cashea import CuotaCashea
-
-
 @user_bp.route('/gastos')
 @login_required
 def gastos_listado():
-    from datetime import date, timedelta
-
     uid = current_user.id
     hoy = date.today()
 
@@ -1597,48 +1674,48 @@ def gastos_listado():
 @user_bp.route('/gastos/crear', methods=['POST'])
 @login_required
 def gastos_crear():
-    from datetime import date, datetime as _dt
-
     uid = current_user.id
 
     categoria = request.form.get('categoria', '').strip()
     descripcion = request.form.get('descripcion', '').strip()
-    monto_usd = request.form.get('monto_usd', '0').strip()
-    monto_ves = request.form.get('monto_ves', '0').strip()
+    monto_usd_raw = (request.form.get('monto_usd') or '0').replace(',', '.').strip()
+    monto_ves_raw = (request.form.get('monto_ves') or '0').replace(',', '.').strip()
     fecha_str = request.form.get('fecha', '').strip()
     metodo_pago = request.form.get('metodo_pago', 'efectivo').strip()
     proveedor_nombre = request.form.get('proveedor_nombre', '').strip()
     notas = request.form.get('notas', '').strip()
 
-    if not categoria or not descripcion or not monto_usd:
-        flash('Categoria, descripcion y monto son obligatorios', 'danger')
+    if not categoria or not descripcion or not monto_usd_raw:
+        flash('Categoría, descripción y monto son obligatorios', 'danger')
+        return redirect(url_for('user.gastos_listado'))
+
+    if categoria not in CATEGORIAS_GASTOS:
+        flash('Categoría inválida', 'danger')
         return redirect(url_for('user.gastos_listado'))
 
     try:
-        monto_usd = float(monto_usd)
+        monto_usd = float(monto_usd_raw)
         if monto_usd <= 0:
-            raise ValueError('Monto debe ser mayor a 0')
+            raise ValueError()
     except (ValueError, TypeError):
-        flash('Monto invalido', 'danger')
+        flash('Monto inválido', 'danger')
         return redirect(url_for('user.gastos_listado'))
 
     try:
-        monto_ves = float(monto_ves) if monto_ves else 0
+        monto_ves = float(monto_ves_raw) if monto_ves_raw else 0
     except (ValueError, TypeError):
         monto_ves = 0
 
     if fecha_str:
         try:
-            fecha = _dt.strptime(fecha_str, '%Y-%m-%d').date()
+            fecha = datetime.strptime(fecha_str, '%Y-%m-%d').date()
         except ValueError:
             fecha = date.today()
     else:
         fecha = date.today()
 
     try:
-        from ..services.tasas import TasasService
-        tasa = TasasService.obtener_tasa_bcv()
-        tasa = float(tasa) if tasa else 0
+        tasa = float(TasasService.obtener_tasa_bcv() or 0)
     except Exception:
         tasa = 0
 
@@ -1665,8 +1742,6 @@ def gastos_crear():
 @user_bp.route('/gastos/<int:gasto_id>/editar', methods=['POST'])
 @login_required
 def gastos_editar(gasto_id):
-    from datetime import date, datetime as _dt
-
     uid = current_user.id
     gasto = Gasto.query.filter_by(id=gasto_id, usuario_id=uid).first()
     if not gasto:
@@ -1675,18 +1750,24 @@ def gastos_editar(gasto_id):
 
     gasto.categoria = request.form.get('categoria', gasto.categoria).strip()
     gasto.descripcion = request.form.get('descripcion', gasto.descripcion).strip()
-    try:
-        gasto.monto_usd = float(request.form.get('monto_usd', gasto.monto_usd))
-    except (ValueError, TypeError):
-        pass
+
+    raw = (request.form.get('monto_usd') or '').replace(',', '.').strip()
+    if raw:
+        try:
+            gasto.monto_usd = float(raw)
+        except ValueError:
+            pass
+
     gasto.metodo_pago = request.form.get('metodo_pago', gasto.metodo_pago).strip()
-    gasto.proveedor_nombre = request.form.get('proveedor_nombre', gasto.proveedor_nombre or '').strip()
+    gasto.proveedor_nombre = request.form.get(
+        'proveedor_nombre', gasto.proveedor_nombre or ''
+    ).strip()
     gasto.notas = request.form.get('notas', gasto.notas or '').strip()
 
     fecha_str = request.form.get('fecha', '')
     if fecha_str:
         try:
-            gasto.fecha = _dt.strptime(fecha_str, '%Y-%m-%d').date()
+            gasto.fecha = datetime.strptime(fecha_str, '%Y-%m-%d').date()
         except ValueError:
             pass
 
@@ -1705,7 +1786,6 @@ def gastos_eliminar(gasto_id):
 
     db.session.delete(gasto)
     db.session.commit()
-
     return jsonify({'success': True})
 
 
@@ -1715,8 +1795,6 @@ def gastos_eliminar(gasto_id):
 @user_bp.route('/proveedores/facturas')
 @login_required
 def proveedores_facturas():
-    from datetime import date
-
     uid = current_user.id
     hoy = date.today()
 
@@ -1731,7 +1809,10 @@ def proveedores_facturas():
     elif filtro_estado == 'pagada':
         query = query.filter_by(estado='pagada')
     elif filtro_estado == 'vencida':
-        query = query.filter(FacturaProveedor.estado == 'pendiente', FacturaProveedor.fecha_vencimiento < hoy)
+        query = query.filter(
+            FacturaProveedor.estado == 'pendiente',
+            FacturaProveedor.fecha_vencimiento < hoy,
+        )
     elif filtro_estado == 'por_vencer':
         query = query.filter(
             FacturaProveedor.estado == 'pendiente',
@@ -1758,8 +1839,14 @@ def proveedores_facturas():
 
     total_pendiente = sum(float(f.monto_usd or 0) for f in facturas if f.estado == 'pendiente')
     total_pagado = sum(float(f.monto_usd or 0) for f in facturas if f.estado == 'pagada')
-    total_vencidas = sum(float(f.monto_usd or 0) for f in facturas if f.estado == 'pendiente' and f.vencida)
-    total_por_vencer = sum(float(f.monto_usd or 0) for f in facturas if f.estado == 'pendiente' and f.por_vencer)
+    total_vencidas = sum(
+        float(f.monto_usd or 0) for f in facturas
+        if f.estado == 'pendiente' and f.vencida
+    )
+    total_por_vencer = sum(
+        float(f.monto_usd or 0) for f in facturas
+        if f.estado == 'pendiente' and f.por_vencer
+    )
 
     return render_template(
         'user/facturas_proveedores.html',
@@ -1778,36 +1865,34 @@ def proveedores_facturas():
 @user_bp.route('/proveedores/facturas/crear', methods=['POST'])
 @login_required
 def proveedores_crear():
-    from datetime import date, datetime as _dt
-
     uid = current_user.id
 
     proveedor_nombre = request.form.get('proveedor_nombre', '').strip()
     proveedor_rif = request.form.get('proveedor_rif', '').strip()
     proveedor_telefono = request.form.get('proveedor_telefono', '').strip()
     nro_factura = request.form.get('nro_factura', '').strip()
-    monto_usd = request.form.get('monto_usd', '0').strip()
+    monto_usd_raw = (request.form.get('monto_usd') or '0').replace(',', '.').strip()
     tipo = request.form.get('tipo', 'contado').strip()
     fecha_emision_str = request.form.get('fecha_emision', '').strip()
     fecha_vencimiento_str = request.form.get('fecha_vencimiento', '').strip()
     notas = request.form.get('notas', '').strip()
     metodo_pago = request.form.get('metodo_pago', 'efectivo').strip()
 
-    if not proveedor_nombre or not monto_usd:
+    if not proveedor_nombre or not monto_usd_raw:
         flash('Proveedor y monto son obligatorios', 'danger')
         return redirect(url_for('user.proveedores_facturas'))
 
     try:
-        monto_usd = float(monto_usd)
+        monto_usd = float(monto_usd_raw)
         if monto_usd <= 0:
             raise ValueError()
     except (ValueError, TypeError):
-        flash('Monto invalido', 'danger')
+        flash('Monto inválido', 'danger')
         return redirect(url_for('user.proveedores_facturas'))
 
     if fecha_emision_str:
         try:
-            fecha_emision = _dt.strptime(fecha_emision_str, '%Y-%m-%d').date()
+            fecha_emision = datetime.strptime(fecha_emision_str, '%Y-%m-%d').date()
         except ValueError:
             fecha_emision = date.today()
     else:
@@ -1816,20 +1901,16 @@ def proveedores_crear():
     fecha_vencimiento = None
     if tipo == 'credito' and fecha_vencimiento_str:
         try:
-            fecha_vencimiento = _dt.strptime(fecha_vencimiento_str, '%Y-%m-%d').date()
+            fecha_vencimiento = datetime.strptime(fecha_vencimiento_str, '%Y-%m-%d').date()
         except ValueError:
             pass
 
     try:
-        from ..services.tasas import TasasService
         tasa = float(TasasService.obtener_tasa_bcv() or 0)
     except Exception:
         tasa = 0
 
-    if tipo == 'contado':
-        estado = 'pagada'
-    else:
-        estado = 'pendiente'
+    estado = 'pagada' if tipo == 'contado' else 'pendiente'
 
     factura = FacturaProveedor(
         usuario_id=uid,
@@ -1860,18 +1941,16 @@ def proveedores_crear():
 @user_bp.route('/proveedores/facturas/<int:factura_id>/pagar', methods=['POST'])
 @login_required
 def proveedores_pagar(factura_id):
-    from datetime import date
-
     uid = current_user.id
     factura = FacturaProveedor.query.filter_by(id=factura_id, usuario_id=uid).first()
     if not factura:
         return jsonify({'success': False, 'error': 'Factura no encontrada'}), 404
 
     if factura.estado == 'pagada':
-        return jsonify({'success': False, 'error': 'Ya esta pagada'}), 400
+        return jsonify({'success': False, 'error': 'Ya está pagada'}), 400
 
     data = request.get_json() or {}
-    metodo_pago = data.get('metodo_pago', 'efectivo').strip() or 'efectivo'
+    metodo_pago = (data.get('metodo_pago') or 'efectivo').strip() or 'efectivo'
 
     factura.estado = 'pagada'
     factura.fecha_pago = date.today()
@@ -1879,7 +1958,6 @@ def proveedores_pagar(factura_id):
     factura.metodo_pago = metodo_pago
 
     db.session.commit()
-
     return jsonify({'success': True})
 
 
@@ -1891,27 +1969,25 @@ def proveedores_eliminar(factura_id):
     if not factura:
         return jsonify({'success': False, 'error': 'Factura no encontrada'}), 404
 
-    if factura.gasto:
+    if getattr(factura, 'gasto', None):
         db.session.delete(factura.gasto)
 
     db.session.delete(factura)
     db.session.commit()
-
     return jsonify({'success': True})
 
+
 # ============================================================
-# CASHEA (VIP)
+# CASHEA
 # ============================================================
 @user_bp.route('/cashea')
 @login_required
 def cashea_listado():
-    """Listado de facturas Cashea con resumen."""
     uid = current_user.id
 
     filtro_estado = request.args.get('estado', 'todas').strip()
     filtro_buscar = request.args.get('buscar', '').strip()
 
-    # 1. Obtener las facturas filtradas para la tabla
     query = FacturaCobrar.query.filter(
         FacturaCobrar.usuario_id == uid,
         FacturaCobrar.tipo_venta == 'cashea',
@@ -1931,7 +2007,6 @@ def cashea_listado():
                     or bl in (f.cashea_cedula or '').lower()
                     or bl in (f.nro_factura or '').lower()]
 
-    # 2. Calcular los totales globales para las tarjetas de resumen
     todas_facturas_cashea = FacturaCobrar.query.filter(
         FacturaCobrar.usuario_id == uid,
         FacturaCobrar.tipo_venta == 'cashea',
@@ -1945,13 +2020,11 @@ def cashea_listado():
     for f in todas_facturas_cashea:
         total_ventas_cashea += float(f.total_usd or 0)
         total_inicial += float(f.cashea_monto_inicial or 0)
-        
-        # Sumar cuotas pagadas
+
         for c in f.cuotas_cashea:
             if c.estado == 'pagada':
                 total_cuotas_pagadas += float(c.monto_usd or 0)
-                
-        # Calcular ganancia de esta factura
+
         ventas = Venta.query.filter_by(nro_factura=f.nro_factura, usuario_id=uid).all()
         for v in ventas:
             if v.producto:
@@ -1961,7 +2034,6 @@ def cashea_listado():
 
     total_cobrado = total_inicial + total_cuotas_pagadas
 
-    from ..services.tasas import TasasService
     tasas = TasasService.obtener_tasas(uid)
 
     return render_template(
@@ -1970,7 +2042,6 @@ def cashea_listado():
         filtro_estado=filtro_estado,
         filtro_buscar=filtro_buscar,
         tasas=tasas,
-        # Variables para las tarjetas de resumen
         total_ventas_cashea=total_ventas_cashea,
         total_cobrado=total_cobrado,
         total_inicial=total_inicial,
@@ -1983,9 +2054,7 @@ def cashea_listado():
 @user_bp.route('/cashea/cuota/<int:cuota_id>/pagar', methods=['POST'])
 @login_required
 def cashea_pagar_cuota(cuota_id):
-    """Marca una cuota Cashea como pagada."""
     uid = current_user.id
-    # Filtro directo: solo cuotas de facturas del usuario actual
     cuota = CuotaCashea.query.join(FacturaCobrar).filter(
         CuotaCashea.id == cuota_id,
         FacturaCobrar.usuario_id == uid,
@@ -1998,23 +2067,24 @@ def cashea_pagar_cuota(cuota_id):
     if exito:
         db.session.commit()
         return jsonify({'success': True})
-    else:
-        return jsonify({'success': False, 'error': error}), 400
+    return jsonify({'success': False, 'error': error}), 400
+
 
 # ============================================================
-# CAJA (APERTURA Y CIERRE)
+# CAJA (apertura, cierre y cierres de vendedores)
 # ============================================================
 @user_bp.route('/caja', methods=['GET', 'POST'])
 @login_required
 def caja():
     uid = current_user.id
     caja_abierta = CajaTurno.query.filter_by(usuario_id=uid, estado='abierta').first()
-    
+
+    # --- Lógica para abrir caja (POST) ---
     if request.method == 'POST' and not caja_abierta:
         try:
-            usd = float(request.form.get('saldo_inicial_usd', 0) or 0)
-            bs = float(request.form.get('saldo_inicial_bs', 0) or 0)
-            
+            usd = float((request.form.get('saldo_inicial_usd') or '0').replace(',', '.'))
+            bs = float((request.form.get('saldo_inicial_bs') or '0').replace(',', '.'))
+
             nueva_caja = CajaTurno(
                 usuario_id=uid,
                 saldo_inicial_usd=usd,
@@ -2025,59 +2095,141 @@ def caja():
             db.session.commit()
             flash('Caja abierta correctamente.', 'success')
             return redirect(url_for('user.caja'))
-        except Exception as e:
+        except Exception:
             db.session.rollback()
-            flash(f'Error al abrir caja: {e}', 'danger')
+            logger.exception('Error abriendo caja')
+            flash('Error al abrir caja.', 'danger')
 
-    cierres = CajaTurno.query.filter_by(usuario_id=uid, estado='cerrada').order_by(CajaTurno.cerrada_en.desc()).limit(10).all()
+    # --- Lógica de filtrado para cierres anteriores (GET) ---
+    desde_str = request.args.get('desde', '')
+    hasta_str = request.args.get('hasta', '')
     
-    # ✅ Cierres de vendedores
-    from sqlalchemy.orm import aliased
-    vendedor_alias = aliased(__import__('app.models.usuario', fromlist=['Usuario']).Usuario)
-    cierres_vendedores = db.session.query(CajaTurno, vendedor_alias.nombre).\
-        join(vendedor_alias, CajaTurno.vendedor_id == vendedor_alias.id).\
-        filter(CajaTurno.usuario_id == uid, CajaTurno.estado == 'cerrada').\
-        order_by(CajaTurno.cerrada_en.desc()).limit(20).all()
-    
-    from ..services.tasas import TasasService
+    query_cierres = CajaTurno.query.filter_by(usuario_id=uid, estado='cerrada')
+
+    # Si el usuario envía fechas, filtramos
+    if desde_str:
+        try:
+            desde_dt = datetime.strptime(desde_str, '%Y-%m-%d')
+            query_cierres = query_cierres.filter(CajaTurno.cerrada_en >= desde_dt)
+        except ValueError:
+            pass
+            
+    if hasta_str:
+        try:
+            # Sumamos 1 día para incluir todo el día de 'hasta'
+            hasta_dt = datetime.strptime(hasta_str, '%Y-%m-%d') + timedelta(days=1)
+            query_cierres = query_cierres.filter(CajaTurno.cerrada_en < hasta_dt)
+        except ValueError:
+            pass
+
+    # Si no hay filtro, mostramos los últimos 10 por defecto
+    if not desde_str and not hasta_str:
+        cierres = query_cierres.order_by(CajaTurno.cerrada_en.desc()).limit(10).all()
+    else:
+        cierres = query_cierres.order_by(CajaTurno.cerrada_en.desc()).all()
+
+    # Asignar tasa a cierres viejos que no la tengan
     tasa_actual = TasasService.obtener_tasa_bcv()
-    return render_template('user/caja.html', caja_abierta=caja_abierta, cierres_anteriores=cierres, tasa_bcv=tasa_actual, cierres_vendedores=cierres_vendedores)
+    for c in cierres:
+        if not c.tasa_cierre or float(c.tasa_cierre) == 0:
+            c.tasa_cierre = tasa_actual
+
+    # --- Cierres de vendedores (limitamos a los últimos 5) ---
+    from ..models.usuario import Usuario as _Usuario
+    from sqlalchemy.orm import aliased
+
+    vendedor_alias = aliased(_Usuario)
+    filas = db.session.query(
+        CajaTurno,
+        vendedor_alias.nombre.label('vendedor_nombre'),
+    ).join(
+        vendedor_alias, CajaTurno.vendedor_id == vendedor_alias.id
+    ).filter(
+        CajaTurno.usuario_id == uid,
+        CajaTurno.estado == 'cerrada',
+    ).order_by(
+        CajaTurno.cerrada_en.desc()
+    ).limit(5).all()
+
+    cierres_vendedores = [
+        {'cierre': cierre, 'vendedor_nombre': nombre}
+        for cierre, nombre in filas
+    ]
+
+    return render_template(
+        'user/caja.html',
+        caja_abierta=caja_abierta,
+        cierres_anteriores=cierres,
+        cierres_vendedores=cierres_vendedores,
+        tasa_bcv=tasa_actual,
+        desde_str=desde_str,
+        hasta_str=hasta_str
+    )
+
 
 @user_bp.route('/caja/cerrar', methods=['POST'])
 @login_required
 def cerrar_caja():
     uid = current_user.id
     caja = CajaTurno.query.filter_by(usuario_id=uid, estado='abierta').first()
-    
-    if caja:
+
+    if not caja:
+        flash('No hay ninguna caja abierta para cerrar.', 'warning')
+        return redirect(url_for('user.caja'))
+
+    try:
+        real_usd = float((request.form.get('saldo_real_usd') or '0').replace(',', '.'))
+        real_bs = float((request.form.get('saldo_real_bs') or '0').replace(',', '.'))
+        
+        tasa_hoy = float(TasasService.obtener_tasa_bcv() or 0)
+        if tasa_hoy <= 0:
+            tasa_hoy = 1.0 # Evitar división por cero
+
         caja.estado = 'cerrada'
         caja.cerrada_en = datetime.utcnow()
-        
-        # Arqueo Z (Cálculo de faltantes/sobrantes)
-        caja.saldo_real_usd = float(request.form.get('saldo_real_usd', 0) or 0)
-        caja.saldo_real_bs = float(request.form.get('saldo_real_bs', 0) or 0)
-        
-        esperado_usd = float(caja.saldo_inicial_usd) + float(caja.total_ventas_efectivo_usd)
-        esperado_bs = float(caja.saldo_inicial_bs) + float(caja.total_ventas_efectivo_bs)
-        
-        caja.diferencia_usd = caja.saldo_real_usd - esperado_usd
-        caja.diferencia_bs = caja.saldo_real_bs - esperado_bs
-        
+        caja.tasa_cierre = tasa_hoy # Guardamos la tasa usada
+
+        caja.saldo_real_usd = real_usd
+        caja.saldo_real_bs = real_bs
+
+        # 1. Calcular el esperado en cada moneda
+        esperado_usd = float(caja.saldo_inicial_usd or 0) + float(caja.total_ventas_efectivo_usd or 0)
+        esperado_bs = float(caja.saldo_inicial_bs or 0) + float(caja.total_ventas_efectivo_bs or 0)
+
+        # 2. Convertir TODO a dólares para comparar
+        total_fisico_usd = real_usd + (real_bs / tasa_hoy)
+        total_esperado_usd = esperado_usd + (esperado_bs / tasa_hoy)
+
+        # 3. Calcular la diferencia real en USD
+        dif_usd_real = total_fisico_usd - total_esperado_usd
+
+        # 4. Si la diferencia es menor a 0.10$, se considera 0 (redondeo)
+        if abs(dif_usd_real) < 0.10:
+            dif_usd_real = 0.0
+
+        # 5. Guardar las diferencias (la de Bs es la de USD multiplicada por la tasa)
+        caja.diferencia_usd = round(dif_usd_real, 2)
+        caja.diferencia_bs = round(dif_usd_real * tasa_hoy, 2)
+
         db.session.commit()
         flash('Caja cerrada correctamente. Turno finalizado.', 'success')
-    else:
-        flash('No hay ninguna caja abierta para cerrar.', 'warning')
         
+    except Exception as e:
+        db.session.rollback()
+        logger.exception('Error cerrando caja')
+        flash('Error al cerrar la caja.', 'danger')
+
     return redirect(url_for('user.caja'))
 
 
 # ============================================================
-# SCANNER DE PRECIOS (MODO PASILLO)
+# SCANNER DE PRECIOS (modo pasillo)
 # ============================================================
 @user_bp.route('/scanner')
 @login_required
 def scanner():
     return render_template('user/scanner.html', tiempo_scanner=current_user.scanner_tiempo or 10)
+
 
 @user_bp.route('/scanner/configurar', methods=['POST'])
 @login_required
@@ -2086,46 +2238,49 @@ def configurar_scanner():
         tiempo = int(request.form.get('tiempo', 10))
         current_user.scanner_tiempo = tiempo
         db.session.commit()
-        flash('Tiempo de pantalla actualizado a ' + str(tiempo) + ' segundos.', 'success')
-    except Exception as e:
+        flash(f'Tiempo de pantalla actualizado a {tiempo} segundos.', 'success')
+    except Exception:
         db.session.rollback()
+        logger.exception('Error configurando scanner')
         flash('Error al configurar el tiempo.', 'danger')
     return redirect(url_for('user.scanner'))
+
 
 @user_bp.route('/scanner/buscar', methods=['POST'])
 @login_required
 def scanner_buscar():
     data = request.get_json() or {}
-    codigo = data.get('codigo', '').strip()
-    
+    codigo = (data.get('codigo') or '').strip()
+
     if not codigo:
         return jsonify({'success': False, 'error': 'Código vacío'})
-        
-    # Buscar producto (por código exacto o nombre)
-    from ..models.producto import Producto, ProductoVariante
-    from ..services.tasas import TasasService
-    
+
+    codigo_like = codigo.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+
     producto = Producto.query.filter(
         Producto.usuario_id == current_user.id,
         Producto.activo.is_(True),
-        db.or_(Producto.codigo.ilike(codigo), Producto.nombre.ilike(f'%{codigo}%'))
+        db.or_(
+            db.func.lower(Producto.codigo) == codigo.lower(),
+            Producto.nombre.ilike(f'%{codigo_like}%'),
+        ),
     ).first()
-    
+
     if not producto:
         return jsonify({'success': False, 'error': 'Producto no encontrado'})
-        
+
     tasas = TasasService.obtener_tasas(current_user.id)
-    tasa_actual = float(tasas['oficial'])
-    
-    # Formatear precios
-    precio_usd = float(producto.precio_venta_usd)
-    precio_bs = precio_usd * tasa_actual
-    
+    tasa_actual = float(tasas.get('oficial') or 0)
+    if tasa_actual <= 0:
+        return jsonify({'success': False, 'error': 'Tasa no disponible'}), 503
+
+    precio_usd = float(producto.precio_venta_usd or 0)
+
     return jsonify({
         'success': True,
         'nombre': producto.nombre,
         'codigo': producto.codigo,
         'precio_usd': precio_usd,
-        'precio_bs': precio_bs,
-        'tasa': tasa_actual
+        'precio_bs': round(precio_usd * tasa_actual, 2),
+        'tasa': tasa_actual,
     })

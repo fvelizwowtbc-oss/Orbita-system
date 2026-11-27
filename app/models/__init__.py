@@ -10,6 +10,7 @@ from .factura import FacturaCobrar, Abono
 from .suscripcion import Suscripcion
 from .config import ConfigEmpresa, ConfigTasa
 from .caja import CajaTurno
+from .token_descarga import TokenDescarga
 
 __all__ = [
     'Usuario', 'VendedorConfig', 'Producto', 'ProductoVariante', 'Cliente', 'Venta',

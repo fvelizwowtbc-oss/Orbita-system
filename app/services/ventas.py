@@ -1,14 +1,12 @@
 # app/services/ventas.py
-from datetime import date
-from decimal import Decimal
 import logging
+from decimal import Decimal, InvalidOperation
 
 from ..extensions import db
 from ..models.producto import Producto
 from ..models.venta import Venta
 from ..models.factura import FacturaCobrar, Abono
 from ..models.caja import CajaTurno
-from ..models.cliente import Cliente
 from .tasas import TasasService
 from ..utils.helpers import generar_numero_factura
 
@@ -20,20 +18,21 @@ class VentaError(Exception):
     pass
 
 
+def _to_decimal(valor, default='0'):
+    try:
+        return Decimal(str(valor if valor is not None else default))
+    except (InvalidOperation, ValueError, TypeError):
+        return Decimal(default)
+
+
 class VentasService:
 
     @staticmethod
     def procesar(usuario_id, data, vendedor_id=None):
         """
-        Procesa una venta multi-item.
-        data: {
-            items: [{producto_id, cantidad, precio_usd, tasa_usada}],
-            tipo_venta: 'contado'|'credito',
-            cliente_id, cliente_nombre,
-            metodo_pago, observaciones,
-            monto_inicial_usd, monto_inicial_ves,
-            vendedor_id
-        }
+        Procesa una venta multi-item. NO hace commit: el caller controla
+        la transacción (así se puede envolver en una transacción mayor,
+        por ejemplo para Cashea).
         """
         items = data.get('items', [])
         if not items:
@@ -53,57 +52,59 @@ class VentasService:
         try:
             for item in items:
                 pid = item['producto_id']
-                cant = float(item['cantidad'])
-                pu = float(item['precio_usd'])
+                cant = _to_decimal(item['cantidad'])
+                pu = _to_decimal(item['precio_usd'])
                 tasa_usada = item.get('tasa_usada', tasas['activa'])
 
-                # Bloqueo pesimista: SELECT ... FOR UPDATE (SQLite no soporta, pero evitamos race con verificación)
                 producto = Producto.query.filter_by(id=pid, usuario_id=usuario_id).first()
                 if not producto:
                     raise VentaError(f'Producto {pid} no encontrado')
-                if producto.stock_actual < cant:
+
+                stock_actual = _to_decimal(producto.stock_actual)
+                if stock_actual < cant:
                     raise VentaError(
                         f'Stock insuficiente de "{producto.nombre}". '
                         f'Disponible: {producto.stock_actual}'
                     )
 
                 total_item = cant * pu
-                total_usd += total_item
+                total_usd += float(total_item)
 
-                # Descontar stock del producto
-                from decimal import Decimal
                 es_peso = producto.categoria in ('Carniceria', 'Charcuteria')
-                
-                if es_peso:
-                    producto.stock_actual = Decimal(str(producto.stock_actual or 0)) - Decimal(str(cant))
-                else:
-                    producto.stock_actual = int(producto.stock_actual or 0) - int(cant)
 
-                # ✅ Descontar stock de la variante si aplica
+                if es_peso:
+                    producto.stock_actual = stock_actual - cant
+                else:
+                    producto.stock_actual = int(stock_actual) - int(cant)
+
+                # Descontar stock de variante si aplica
                 variante_id_venta = item.get('variante_id')
                 if variante_id_venta:
                     from ..models.producto import ProductoVariante
-                    variante = ProductoVariante.query.filter_by(id=variante_id_venta, producto_id=pid).first()
+                    variante = ProductoVariante.query.filter_by(
+                        id=variante_id_venta, producto_id=pid
+                    ).first()
                     if variante:
+                        stock_var = _to_decimal(variante.stock_actual)
                         if es_peso:
-                            variante.stock_actual = Decimal(str(variante.stock_actual or 0)) - Decimal(str(cant))
+                            variante.stock_actual = stock_var - cant
                         else:
-                            variante.stock_actual = int(variante.stock_actual or 0) - int(cant)
+                            variante.stock_actual = int(stock_var) - int(cant)
 
                 venta = Venta(
                     usuario_id=usuario_id,
                     producto_id=pid,
                     vendedor_id=data.get('vendedor_id') or vendedor_id,
-                    cantidad=cant,
-                    precio_usd=pu,
+                    cantidad=float(cant),
+                    precio_usd=float(pu),
                     tasa_oficial=tasas['oficial'],
                     tasa_manual1=tasas['manual1'],
                     tasa_manual2=tasas['manual2'],
                     tasa_usada=tasa_usada,
-                    total_usd=total_item,
-                    total_oficial=total_item * tasas['oficial'],
-                    total_manual1=total_item * tasas['manual1'],
-                    total_manual2=total_item * tasas['manual2'],
+                    total_usd=float(total_item),
+                    total_oficial=float(total_item) * float(tasas['oficial']),
+                    total_manual1=float(total_item) * float(tasas['manual1']),
+                    total_manual2=float(total_item) * float(tasas['manual2']),
                     metodo_pago=data.get('metodo_pago', 'efectivo'),
                     observaciones=data.get('observaciones', ''),
                     tipo_venta=tipo_venta,
@@ -111,7 +112,7 @@ class VentasService:
                     cliente_nombre=cliente_nombre,
                 )
                 db.session.add(venta)
-                db.session.flush()  # para obtener ID
+                db.session.flush()
 
                 if primera_venta_id is None:
                     primera_venta_id = venta.id
@@ -119,25 +120,21 @@ class VentasService:
                 ventas_creadas.append({
                     'venta_id': venta.id,
                     'producto': producto.nombre,
-                    'cantidad': cant,
-                    'precio_usd': pu,
-                    'total_usd': total_item,
+                    'cantidad': float(cant),
+                    'precio_usd': float(pu),
+                    'total_usd': float(total_item),
                     'nombre': producto.nombre,
                 })
 
-            # Generar número de factura
             nro_factura = generar_numero_factura(primera_venta_id)
 
-            # Actualizar todas las ventas con el número de factura
             for v in ventas_creadas:
                 venta = db.session.get(Venta, v['venta_id'])
                 venta.nro_factura = nro_factura
 
-            # Calcular totales en VES
-            tasa_venta = tasas.get(tasas['activa'], 0)
+            tasa_venta = float(tasas.get(tasas['activa'], 0))
             total_ves = total_usd * tasa_venta
 
-            # Crear factura por cobrar
             if tipo_venta == 'contado':
                 saldo_usd, saldo_ves, estado = 0, 0, 'pagado'
             else:
@@ -161,7 +158,6 @@ class VentasService:
             db.session.add(factura)
             db.session.flush()
 
-            # Abono inicial
             if monto_inicial_usd > 0:
                 abono = Abono(
                     factura_id=factura.id,
@@ -172,30 +168,36 @@ class VentasService:
                     notas='Pago inicial',
                 )
                 db.session.add(abono)
-            # ✅ SUMAR A LA CAJA SOLO A LA MONEDA CORRESPONDIENTE
+
+            # Sumar a caja solo a la moneda correspondiente
             metodo = data.get('metodo_pago', 'efectivo')
             if metodo in ('efectivo', 'divisa'):
-                from decimal import Decimal
-                
-                # Identificar si la venta la hizo un vendedor
                 vendedor_actual_id = data.get('vendedor_id') or vendedor_id
-                
+
                 if vendedor_actual_id:
-                    caja_abierta = CajaTurno.query.filter_by(vendedor_id=vendedor_actual_id, estado='abierta').first()
+                    caja_abierta = CajaTurno.query.filter_by(
+                        vendedor_id=vendedor_actual_id, estado='abierta'
+                    ).first()
                 else:
-                    caja_abierta = CajaTurno.query.filter_by(usuario_id=usuario_id, vendedor_id=None, estado='abierta').first()
+                    caja_abierta = CajaTurno.query.filter_by(
+                        usuario_id=usuario_id, vendedor_id=None, estado='abierta'
+                    ).first()
 
                 if caja_abierta:
-                    # Si paga en Bs (efectivo), sumar SOLO a la caja en Bs
                     if metodo == 'efectivo':
-                        caja_abierta.total_ventas_efectivo_bs = Decimal(str(caja_abierta.total_ventas_efectivo_bs or 0)) + Decimal(str(total_ves))
-                    # Si paga en Divisas ($), sumar SOLO a la caja en Dólares
+                        caja_abierta.total_ventas_efectivo_bs = (
+                            _to_decimal(caja_abierta.total_ventas_efectivo_bs)
+                            + _to_decimal(total_ves)
+                        )
                     elif metodo == 'divisa':
-                        caja_abierta.total_ventas_efectivo_usd = Decimal(str(caja_abierta.total_ventas_efectivo_usd or 0)) + Decimal(str(total_usd))
-            
-            db.session.commit()
+                        caja_abierta.total_ventas_efectivo_usd = (
+                            _to_decimal(caja_abierta.total_ventas_efectivo_usd)
+                            + _to_decimal(total_usd)
+                        )
 
-            db.session.commit()
+            # ⚠️ SIN COMMIT: el caller decide cuándo confirmar.
+            # Así se puede envolver en una transacción mayor (ej. Cashea).
+            db.session.flush()
 
             return {
                 'ventas': ventas_creadas,
@@ -208,7 +210,6 @@ class VentasService:
             }
 
         except Exception as e:
-            db.session.rollback()
             logger.error(f'Error procesando venta: {e}')
             if isinstance(e, VentaError):
                 raise
@@ -220,26 +221,30 @@ class VentasService:
         if not factura:
             return False, 'Factura no encontrada'
 
+        try:
+            monto_usd = float(monto_usd)
+            monto_ves = float(monto_ves)
+            tasa_usada = float(tasa_usada)
+        except (ValueError, TypeError):
+            return False, 'Montos inválidos'
+
         if monto_usd <= 0:
             return False, 'Monto debe ser mayor a 0'
 
         abono = Abono(
             factura_id=factura_id,
-            monto_usd=round(float(monto_usd), 2),
-            monto_ves=round(float(monto_ves), 2),
-            tasa_usada=round(float(tasa_usada), 2),
+            monto_usd=round(monto_usd, 2),
+            monto_ves=round(monto_ves, 2),
+            tasa_usada=round(tasa_usada, 2),
             metodo_pago=metodo,
             notas=notas,
         )
         db.session.add(abono)
 
-        factura.saldo_usd = round(max(0, float(factura.saldo_usd or 0) - float(monto_usd)), 2)
-        factura.saldo_ves = round(max(0, float(factura.saldo_ves or 0) - float(monto_ves)), 2)
+        factura.saldo_usd = round(max(0, float(factura.saldo_usd or 0) - monto_usd), 2)
+        factura.saldo_ves = round(max(0, float(factura.saldo_ves or 0) - monto_ves), 2)
 
-        if factura.saldo_usd < 0.01:
-            factura.estado = 'pagado'
-        else:
-            factura.estado = 'pendiente'
+        factura.estado = 'pagado' if factura.saldo_usd < 0.01 else 'pendiente'
 
         db.session.commit()
         return True, None

@@ -6,7 +6,7 @@
 
 {% block content %}
 <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
-    
+
     <!-- COLUMNA IZQUIERDA -->
     <div class="lg:col-span-2 space-y-6">
         {% if not caja_abierta %}
@@ -20,13 +20,16 @@
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                 <div>
                     <label class="block text-sm font-medium text-slate-700 mb-1">Efectivo inicial (USD)</label>
-                    <input type="number" step="0.01" name="saldo_inicial_usd" value="0" required class="w-full px-4 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-[#0f172a] outline-none transition">
+                    <input type="number" step="0.01" name="saldo_inicial_usd" value="0" required
+                           class="w-full px-4 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-[#0f172a] outline-none transition">
                 </div>
                 <div>
                     <label class="block text-sm font-medium text-slate-700 mb-1">Efectivo inicial (VES)</label>
-                    <input type="number" step="0.01" name="saldo_inicial_bs" value="0" required class="w-full px-4 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-[#0f172a] outline-none transition">
+                    <input type="number" step="0.01" name="saldo_inicial_bs" value="0" required
+                           class="w-full px-4 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-[#0f172a] outline-none transition">
                 </div>
-                <button type="submit" class="w-full mt-4 bg-gradient-to-r from-[#f09433] via-[#dc2743] to-[#bc1888] hover:opacity-90 shadow-md shadow-pink-500/20 text-white font-bold py-3 rounded-lg transition-colors text-lg">
+                <button type="submit"
+                        class="w-full mt-4 bg-gradient-to-r from-[#f09433] via-[#dc2743] to-[#bc1888] hover:opacity-90 shadow-md shadow-pink-500/20 text-white font-bold py-3 rounded-lg transition-colors text-lg">
                     Abrir caja
                 </button>
             </form>
@@ -38,55 +41,86 @@
                 <i class="fas fa-cash-register text-3xl"></i>
             </div>
             <h3 class="text-2xl font-bold text-slate-800 mb-2">Caja Abierta</h3>
-            <p class="text-slate-500 mb-6">Abierta el {{ caja_abierta.abierta_en.strftime('%d/%m/%Y a las %H:%M') }}</p>
-            
+            <p class="text-slate-500 mb-6">
+                Abierta el {{ caja_abierta.abierta_en.strftime('%d/%m/%Y a las %H:%M') if caja_abierta.abierta_en else '—' }}
+            </p>
+
             <div class="grid grid-cols-2 gap-4 max-w-md mx-auto mb-6">
                 <div class="bg-slate-50 p-4 rounded-lg border border-slate-200">
                     <p class="text-xs text-slate-500 uppercase">Base Inicial USD</p>
-                    <p class="text-xl font-bold text-slate-800">${{ "%.2f"|format(caja_abierta.saldo_inicial_usd|float) }}</p>
+                    <p class="text-xl font-bold text-slate-800">${{ "%.2f"|format(caja_abierta.saldo_inicial_usd|float or 0) }}</p>
                 </div>
                 <div class="bg-slate-50 p-4 rounded-lg border border-slate-200">
                     <p class="text-xs text-slate-500 uppercase">Base Inicial Bs</p>
-                    <p class="text-xl font-bold text-slate-800">Bs. {{ "%.2f"|format(caja_abierta.saldo_inicial_bs|float) }}</p>
+                    <p class="text-xl font-bold text-slate-800">Bs. {{ "%.2f"|format(caja_abierta.saldo_inicial_bs|float or 0) }}</p>
                 </div>
             </div>
 
-            <button type="button" onclick="document.getElementById('modalArqueo').classList.remove('hidden')" class="bg-red-600 hover:bg-red-700 text-white font-bold py-3 px-8 rounded-lg transition-colors shadow-lg shadow-red-500/30">
+            <button type="button"
+                    onclick="document.getElementById('modalArqueo').classList.remove('hidden')"
+                    class="bg-red-600 hover:bg-red-700 text-white font-bold py-3 px-8 rounded-lg transition-colors shadow-lg shadow-red-500/30">
                 <i class="fas fa-lock mr-2"></i> Cerrar caja (Arqueo Z)
             </button>
         </div>
         {% endif %}
     </div>
 
-    <!-- COLUMNA DERECHA: CIERRES ANTERIORES -->
-    <div class="bg-white rounded-xl shadow-sm border border-slate-200">
-        <div class="px-5 py-4 border-b border-slate-200">
+        <!-- COLUMNA DERECHA: CIERRES ANTERIORES -->
+    <div class="bg-white rounded-xl shadow-sm border border-slate-200 flex flex-col h-[600px]">
+        <div class="px-5 py-4 border-b border-slate-200 shrink-0">
             <h3 class="font-bold text-slate-800">Cierres anteriores</h3>
+            
+            <!-- FORMULARIO DE FILTRO POR FECHAS -->
+            <form method="GET" action="{{ url_for('user.caja') }}" class="mt-3 flex flex-col gap-2">
+                <div class="flex gap-2">
+                    <div class="flex-1">
+                        <label class="text-[10px] text-slate-500 uppercase font-semibold">Desde</label>
+                        <input type="date" name="desde" value="{{ desde_str }}" class="w-full text-xs px-2 py-1.5 border border-slate-300 rounded focus:ring-1 focus:ring-[#0f172a] outline-none">
+                    </div>
+                    <div class="flex-1">
+                        <label class="text-[10px] text-slate-500 uppercase font-semibold">Hasta</label>
+                        <input type="date" name="hasta" value="{{ hasta_str }}" class="w-full text-xs px-2 py-1.5 border border-slate-300 rounded focus:ring-1 focus:ring-[#0f172a] outline-none">
+                    </div>
+                </div>
+                <div class="flex gap-2 mt-1">
+                    <button type="submit" class="flex-1 bg-slate-800 hover:bg-slate-700 text-white text-xs font-semibold py-1.5 rounded transition">
+                        Filtrar
+                    </button>
+                    {% if desde_str or hasta_str %}
+                    <a href="{{ url_for('user.caja') }}" class="px-3 bg-slate-100 hover:bg-slate-200 text-slate-600 text-xs font-semibold py-1.5 rounded transition flex items-center justify-center" title="Limpiar filtro">
+                        <i class="fas fa-times"></i>
+                    </a>
+                    {% endif %}
+                </div>
+            </form>
         </div>
-        <div class="p-5">
+
+        <div class="p-5 flex-1 overflow-y-auto">
             {% if cierres_anteriores %}
             <div class="space-y-3">
                 {% for cierre in cierres_anteriores %}
                 <div class="p-4 border border-slate-200 rounded-xl hover:bg-slate-50 transition shadow-sm bg-white">
                     <!-- Cabecera: Fecha y Tasa -->
                     <div class="flex justify-between items-center border-b border-slate-100 pb-2 mb-3">
-                        <p class="text-sm font-bold text-slate-800"><i class="far fa-calendar-alt text-slate-400 mr-1"></i> {{ cierre.cerrada_en.strftime('%d/%m/%Y') }}</p>
-                        <span class="text-[10px] bg-slate-100 text-slate-600 px-2 py-0.5 rounded font-medium">Tasa: {{ "%.2f"|format(cierre.tasa_cierre|float or 0) }}</span>
+                        <p class="text-sm font-bold text-slate-800">
+                            <i class="far fa-calendar-alt text-slate-400 mr-1"></i>
+                            {{ cierre.cerrada_en.strftime('%d/%m/%Y') if cierre.cerrada_en else '—' }}
+                        </p>
+                        <span class="text-[10px] bg-slate-100 text-slate-600 px-2 py-0.5 rounded font-medium">
+                            Tasa: {{ "%.2f"|format(cierre.tasa_cierre|float or 0) }}
+                        </span>
                     </div>
-                    
+
                     <!-- Desglose de Montos -->
                     <div class="space-y-2 text-xs mb-3">
-                        <!-- Base Inicial -->
                         <div class="flex justify-between items-center bg-slate-50 p-1.5 rounded border border-slate-100">
                             <span class="text-slate-500 font-medium"><i class="fas fa-lock text-slate-400 w-4"></i> Base Inicial:</span>
                             <span class="text-slate-700">${{ "%.2f"|format(cierre.saldo_inicial_usd|float or 0) }} + Bs. {{ "%.2f"|format(cierre.saldo_inicial_bs|float or 0) }}</span>
                         </div>
-                        <!-- Ventas en Efectivo -->
                         <div class="flex justify-between items-center bg-emerald-50 p-1.5 rounded border border-emerald-100">
                             <span class="text-emerald-700 font-medium"><i class="fas fa-shopping-cart text-emerald-500 w-4"></i> Ventas del Turno:</span>
                             <span class="text-emerald-800">${{ "%.2f"|format(cierre.total_ventas_efectivo_usd|float or 0) }} + Bs. {{ "%.2f"|format(cierre.total_ventas_efectivo_bs|float or 0) }}</span>
                         </div>
-                        <!-- Físico Contado -->
                         <div class="flex justify-between items-center bg-blue-50 p-1.5 rounded border border-blue-100">
                             <span class="text-blue-700 font-medium"><i class="fas fa-hand-holding-usd text-blue-500 w-4"></i> Físico Contado:</span>
                             <span class="text-blue-800">${{ "%.2f"|format(cierre.saldo_real_usd|float or 0) }} + Bs. {{ "%.2f"|format(cierre.saldo_real_bs|float or 0) }}</span>
@@ -110,7 +144,8 @@
             </div>
             {% else %}
             <div class="text-center py-10 text-slate-400">
-                <p class="text-sm">Aún no hay cierres</p>
+                <i class="fas fa-folder-open text-4xl mb-3 opacity-30"></i>
+                <p class="text-sm">No hay cierres en este rango de fechas</p>
             </div>
             {% endif %}
         </div>
@@ -118,7 +153,7 @@
 </div>
 
 {% if caja_abierta %}
-    <!-- ✅ NUEVA COLUMNA: Cierres de Vendedores -->
+    <!-- NUEVA COLUMNA: Cierres de Vendedores -->
     <div class="bg-white rounded-xl shadow-sm border border-slate-200 mt-6">
         <div class="px-5 py-4 border-b border-slate-200 bg-gradient-to-r from-slate-50 to-white">
             <h3 class="font-bold text-slate-800 flex items-center gap-2">
@@ -137,26 +172,42 @@
                             <i class="fas fa-user-tie text-slate-400"></i> {{ item.vendedor_nombre }}
                         </p>
                         <span class="text-[10px] bg-slate-100 text-slate-600 px-2 py-0.5 rounded font-medium">
-                            {{ cierre.cerrada_en.strftime('%d/%m/%Y') }} - Tasa: {{ "%.2f"|format(cierre.tasa_cierre|float or 0) }}
+                            {{ cierre.cerrada_en.strftime('%d/%m/%Y') if cierre.cerrada_en else '—' }}
+                            - Tasa: {{ "%.2f"|format(cierre.tasa_cierre|float or 0) }}
                         </span>
                     </div>
-                    
+
                     <!-- Desglose -->
                     <div class="space-y-2 text-xs mb-3">
                         <div class="flex justify-between items-center bg-slate-50 p-1.5 rounded border border-slate-100">
-                            <span class="text-slate-500 font-medium"><i class="fas fa-lock text-slate-400 w-4"></i> Base Inicial:</span>
-                            <span class="text-slate-700">${{ "%.2f"|format(cierre.saldo_inicial_usd|float or 0) }} + Bs. {{ "%.2f"|format(cierre.saldo_inicial_bs|float or 0) }}</span>
+                            <span class="text-slate-500 font-medium">
+                                <i class="fas fa-lock text-slate-400 w-4"></i> Base Inicial:
+                            </span>
+                            <span class="text-slate-700">
+                                ${{ "%.2f"|format(cierre.saldo_inicial_usd|float or 0) }}
+                                + Bs. {{ "%.2f"|format(cierre.saldo_inicial_bs|float or 0) }}
+                            </span>
                         </div>
                         <div class="flex justify-between items-center bg-emerald-50 p-1.5 rounded border border-emerald-100">
-                            <span class="text-emerald-700 font-medium"><i class="fas fa-shopping-cart text-emerald-500 w-4"></i> Ventas del Turno:</span>
-                            <span class="text-emerald-800">${{ "%.2f"|format(cierre.total_ventas_efectivo_usd|float or 0) }} + Bs. {{ "%.2f"|format(cierre.total_ventas_efectivo_bs|float or 0) }}</span>
+                            <span class="text-emerald-700 font-medium">
+                                <i class="fas fa-shopping-cart text-emerald-500 w-4"></i> Ventas del Turno:
+                            </span>
+                            <span class="text-emerald-800">
+                                ${{ "%.2f"|format(cierre.total_ventas_efectivo_usd|float or 0) }}
+                                + Bs. {{ "%.2f"|format(cierre.total_ventas_efectivo_bs|float or 0) }}
+                            </span>
                         </div>
                         <div class="flex justify-between items-center bg-blue-50 p-1.5 rounded border border-blue-100">
-                            <span class="text-blue-700 font-medium"><i class="fas fa-hand-holding-usd text-blue-500 w-4"></i> Físico Contado:</span>
-                            <span class="text-blue-800">${{ "%.2f"|format(cierre.saldo_real_usd|float or 0) }} + Bs. {{ "%.2f"|format(cierre.saldo_real_bs|float or 0) }}</span>
+                            <span class="text-blue-700 font-medium">
+                                <i class="fas fa-hand-holding-usd text-blue-500 w-4"></i> Físico Contado:
+                            </span>
+                            <span class="text-blue-800">
+                                ${{ "%.2f"|format(cierre.saldo_real_usd|float or 0) }}
+                                + Bs. {{ "%.2f"|format(cierre.saldo_real_bs|float or 0) }}
+                            </span>
                         </div>
                     </div>
-                    
+
                     <!-- Diferencia -->
                     <div class="flex justify-between items-center text-xs pt-2 border-t border-slate-200">
                         <span class="text-slate-600 font-bold">Diferencia:</span>
@@ -181,113 +232,128 @@
         </div>
     </div>
 
-<!-- MODAL DE ARQUEO Z -->
-<div id="modalArqueo" class="hidden fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4">
-    <div class="bg-white rounded-2xl w-full max-w-md shadow-2xl">
-        <div class="px-6 py-4 border-b border-slate-200 bg-gradient-to-r from-[#f09433] via-[#dc2743] to-[#bc1888] hover:opacity-90 shadow-md shadow-pink-500/20 rounded-t-2xl">
-            <h3 class="text-white font-bold text-lg"><i class="fas fa-calculator mr-2"></i> Arqueo Z (Cierre)</h3>
+    <!-- MODAL DE ARQUEO Z -->
+    <div id="modalArqueo" class="hidden fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4">
+        <div class="bg-white rounded-2xl w-full max-w-md shadow-2xl">
+            <div class="px-6 py-4 border-b border-slate-200 bg-gradient-to-r from-[#f09433] via-[#dc2743] to-[#bc1888] rounded-t-2xl">
+                <h3 class="text-white font-bold text-lg"><i class="fas fa-calculator mr-2"></i> Arqueo Z (Cierre)</h3>
+            </div>
+            <form method="POST" action="{{ url_for('user.cerrar_caja') }}" class="p-6 space-y-4">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+                <div class="bg-slate-50 p-4 rounded-lg border border-slate-200 mb-4 text-sm text-slate-600 space-y-2">
+                    <div class="bg-blue-50 p-2 rounded border border-blue-100">
+                        <p class="text-blue-800 font-semibold mb-1">Dólares (USD)</p>
+                        <p><i class="fas fa-lock text-blue-400 w-4"></i> Base: ${{ "%.2f"|format(caja_abierta.saldo_inicial_usd|float or 0) }}</p>
+                        <p><i class="fas fa-shopping-cart text-blue-400 w-4"></i> Ventas: ${{ "%.2f"|format(caja_abierta.total_ventas_efectivo_usd|float or 0) }}</p>
+                        <p class="border-t border-blue-200 mt-1 pt-1 font-bold">
+                            <i class="fas fa-calculator text-blue-400 w-4"></i>
+                            Esperado: ${{ "%.2f"|format((caja_abierta.saldo_inicial_usd|float or 0) + (caja_abierta.total_ventas_efectivo_usd|float or 0)) }}
+                        </p>
+                    </div>
+                    <div class="bg-amber-50 p-2 rounded border border-amber-100">
+                        <p class="text-amber-800 font-semibold mb-1">Bolívares (Bs)</p>
+                        <p><i class="fas fa-lock text-amber-400 w-4"></i> Base: Bs. {{ "%.2f"|format(caja_abierta.saldo_inicial_bs|float or 0) }}</p>
+                        <p><i class="fas fa-shopping-cart text-amber-400 w-4"></i> Ventas: Bs. {{ "%.2f"|format(caja_abierta.total_ventas_efectivo_bs|float or 0) }}</p>
+                        <p class="border-t border-amber-200 mt-1 pt-1 font-bold">
+                            <i class="fas fa-calculator text-amber-400 w-4"></i>
+                            Esperado: Bs. {{ "%.2f"|format((caja_abierta.saldo_inicial_bs|float or 0) + (caja_abierta.total_ventas_efectivo_bs|float or 0)) }}
+                        </p>
+                    </div>
+                </div>
+
+                <div>
+                    <label class="block text-sm font-medium mb-1">Dólares (USD)</label>
+                    <input type="number" step="0.01" name="saldo_real_usd" id="saldo_real_usd"
+                           value="0" placeholder="0.00"
+                           class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-[#0f172a]">
+                </div>
+                <div>
+                    <label class="block text-sm font-medium mb-1">Bolívares (Bs)</label>
+                    <input type="number" step="0.01" name="saldo_real_bs" id="saldo_real_bs"
+                           value="0" placeholder="0.00"
+                           class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-[#0f172a]">
+                </div>
+
+                <!-- Diferencia en vivo -->
+                <div id="resultadoDiferencia" class="hidden mt-4 p-3 rounded-lg border flex justify-between items-center transition-colors">
+                    <span class="font-bold text-sm">Diferencia Total:</span>
+                    <div class="text-right">
+                        <span id="difUsd" class="font-bold block text-lg">$0.00</span>
+                        <span id="difBs" class="text-xs block opacity-80">Bs. 0.00</span>
+                    </div>
+                </div>
+
+                <div class="flex gap-2 pt-4">
+                    <button type="button"
+                            onclick="document.getElementById('modalArqueo').classList.add('hidden')"
+                            class="flex-1 py-2 border rounded-lg text-slate-600 hover:bg-slate-50 font-medium">
+                        Cancelar
+                    </button>
+                    <button type="submit"
+                            class="flex-1 py-2 bg-red-600 hover:bg-red-700 text-white rounded-lg font-bold">
+                        Confirmar Cierre
+                    </button>
+                </div>
+            </form>
         </div>
-        <form method="POST" action="{{ url_for('user.cerrar_caja') }}" class="p-6 space-y-4">
-            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-            
-            <div class="bg-slate-50 p-4 rounded-lg border border-slate-200 mb-4 text-sm text-slate-600 space-y-2">
-                <div class="bg-blue-50 p-2 rounded border border-blue-100">
-                    <p class="text-blue-800 font-semibold mb-1">Dólares (USD)</p>
-                    <p><i class="fas fa-lock text-blue-400 w-4"></i> Base: ${{ "%.2f"|format(caja_abierta.saldo_inicial_usd|float) }}</p>
-                    <p><i class="fas fa-shopping-cart text-blue-400 w-4"></i> Ventas: ${{ "%.2f"|format(caja_abierta.total_ventas_efectivo_usd|float) }}</p>
-                    <p class="border-t border-blue-200 mt-1 pt-1 font-bold"><i class="fas fa-calculator text-blue-400 w-4"></i> Esperado: ${{ "%.2f"|format((caja_abierta.saldo_inicial_usd|float) + (caja_abierta.total_ventas_efectivo_usd|float)) }}</p>
-                </div>
-                <div class="bg-amber-50 p-2 rounded border border-amber-100">
-                    <p class="text-amber-800 font-semibold mb-1">Bolívares (Bs)</p>
-                    <p><i class="fas fa-lock text-amber-400 w-4"></i> Base: Bs. {{ "%.2f"|format(caja_abierta.saldo_inicial_bs|float) }}</p>
-                    <p><i class="fas fa-shopping-cart text-amber-400 w-4"></i> Ventas: Bs. {{ "%.2f"|format(caja_abierta.total_ventas_efectivo_bs|float) }}</p>
-                    <p class="border-t border-amber-200 mt-1 pt-1 font-bold"><i class="fas fa-calculator text-amber-400 w-4"></i> Esperado: Bs. {{ "%.2f"|format((caja_abierta.saldo_inicial_bs|float) + (caja_abierta.total_ventas_efectivo_bs|float)) }}</p>
-                </div>
-            </div>
-            
-            <div>
-                <label class="block text-sm font-medium mb-1">Dólares (USD)</label>
-                <input type="number" step="0.01" name="saldo_real_usd" id="saldo_real_usd" value="0" placeholder="0.00"  class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-[#0f172a]">
-            </div>
-            <div>
-                <label class="block text-sm font-medium mb-1">Bolívares (Bs)</label>
-                <input type="number" step="0.01" name="saldo_real_bs" id="saldo_real_bs" value="0" placeholder="0.00"  class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-[#0f172a]">
-            </div>
-            
-            <!-- Diferencia en vivo -->
-            <div id="resultadoDiferencia" class="hidden mt-4 p-3 rounded-lg border flex justify-between items-center transition-colors">
-                <span class="font-bold text-sm">Diferencia Total:</span>
-                <div class="text-right">
-                    <span id="difUsd" class="font-bold block text-lg">$0.00</span>
-                    <span id="difBs" class="text-xs block opacity-80">Bs. 0.00</span>
-                </div>
-            </div>
-
-            <div class="flex gap-2 pt-4">
-                <button type="button" onclick="document.getElementById('modalArqueo').classList.add('hidden')" class="flex-1 py-2 border rounded-lg text-slate-600 hover:bg-slate-50 font-medium">Cancelar</button>
-                <button type="submit" class="flex-1 py-2 bg-red-600 hover:bg-red-700 text-white rounded-lg font-bold">Confirmar Cierre</button>
-            </div>
-        </form>
     </div>
-</div>
 
-<!-- Script del conversor automático -->
-<script>
-    // Obtenemos la tasa BCV desde el backend
-    
-    
-            calcularDiferencia();
-    }
+    <!-- Script del conversor automático -->
+    <script>
+        // Tasa para conversión (viene del backend). Fallback a 1 si no hay tasa.
+        const TASA_CALCULO = {{ (tasa_bcv|float) if tasa_bcv else 1 }};
 
-            calcularDiferencia();
-    }
+        function calcularDiferencia() {
+            const inputUsd = document.getElementById('saldo_real_usd');
+            const inputBs = document.getElementById('saldo_real_bs');
+            if (!inputUsd || !inputBs) return;
 
-    // Función para calcular y mostrar la diferencia en tiempo real
-    function calcularDiferencia() {
-        const realUsd = parseFloat(document.getElementById('saldo_real_usd').value) || 0;
-        const realBs = parseFloat(document.getElementById('saldo_real_bs').value) || 0;
-        
-        // Datos esperados desde el servidor (Base + Ventas)
-        const baseUsd = {{ caja_abierta.saldo_inicial_usd|float if caja_abierta else 0 }};
-        const baseBs = {{ caja_abierta.saldo_inicial_bs|float if caja_abierta else 0 }};
-        const ventasUsd = {{ caja_abierta.total_ventas_efectivo_usd|float if caja_abierta else 0 }};
-        const ventasBs = {{ caja_abierta.total_ventas_efectivo_bs|float if caja_abierta else 0 }};
+            const realUsd = parseFloat(inputUsd.value) || 0;
+            const realBs = parseFloat(inputBs.value) || 0;
 
-        // Convertir todo a USD
-        const totalFisicoUsd = realUsd + (realBs / TASA_CALCULO);
-        const totalBaseUsd = baseUsd + (baseBs / TASA_CALCULO);
-        const totalVentasUsd = ventasUsd + (ventasBs / TASA_CALCULO);
+            // Datos esperados desde el servidor (Base + Ventas)
+            const baseUsd = {{ caja_abierta.saldo_inicial_usd|float if caja_abierta else 0 }};
+            const baseBs = {{ caja_abierta.saldo_inicial_bs|float if caja_abierta else 0 }};
+            const ventasUsd = {{ caja_abierta.total_ventas_efectivo_usd|float if caja_abierta else 0 }};
+            const ventasBs = {{ caja_abierta.total_ventas_efectivo_bs|float if caja_abierta else 0 }};
 
-        // Fórmula: (Físico - Base) - Ventas
-        const efectivoNeto = totalFisicoUsd - totalBaseUsd;
-        const diferenciaUsd = efectivoNeto - totalVentasUsd;
-        const diferenciaBs = diferenciaUsd * TASA_CALCULO;
+            // Convertir todo a USD
+            const totalFisicoUsd = realUsd + (realBs / TASA_CALCULO);
+            const totalBaseUsd = baseUsd + (baseBs / TASA_CALCULO);
+            const totalVentasUsd = ventasUsd + (ventasBs / TASA_CALCULO);
 
-        // Mostrar en el HTML
-        const divRes = document.getElementById('resultadoDiferencia');
-        const spanUsd = document.getElementById('difUsd');
-        const spanBs = document.getElementById('difBs');
+            // Fórmula: (Físico - Base) - Ventas
+            const efectivoNeto = totalFisicoUsd - totalBaseUsd;
+            const diferenciaUsd = efectivoNeto - totalVentasUsd;
+            const diferenciaBs = diferenciaUsd * TASA_CALCULO;
 
-        divRes.classList.remove('hidden');
-        
-        spanUsd.textContent = '$' + diferenciaUsd.toFixed(2);
-        // Si la diferencia es 0 por la tolerancia, forzar a 0
-        const difBsFinal = (Math.abs(diferenciaUsd) < 0.10) ? 0 : diferenciaBs;
-        spanBs.textContent = 'Bs. ' + difBsFinal.toFixed(2);
+            const divRes = document.getElementById('resultadoDiferencia');
+            const spanUsd = document.getElementById('difUsd');
+            const spanBs = document.getElementById('difBs');
 
-        if (diferenciaUsd < 0) {
-            divRes.className = 'mt-4 p-3 rounded-lg border flex justify-between items-center bg-red-50 border-red-200 text-red-700';
-        } else if (diferenciaUsd > 0) {
-            divRes.className = 'mt-4 p-3 rounded-lg border flex justify-between items-center bg-blue-50 border-blue-200 text-blue-700';
-        } else {
-            divRes.className = 'mt-4 p-3 rounded-lg border flex justify-between items-center bg-emerald-50 border-emerald-200 text-emerald-700';
+            divRes.classList.remove('hidden');
+
+            spanUsd.textContent = '$' + diferenciaUsd.toFixed(2);
+            const difBsFinal = (Math.abs(diferenciaUsd) < 0.10) ? 0 : diferenciaBs;
+            spanBs.textContent = 'Bs. ' + difBsFinal.toFixed(2);
+
+            if (diferenciaUsd < 0) {
+                divRes.className = 'mt-4 p-3 rounded-lg border flex justify-between items-center bg-red-50 border-red-200 text-red-700';
+            } else if (diferenciaUsd > 0) {
+                divRes.className = 'mt-4 p-3 rounded-lg border flex justify-between items-center bg-blue-50 border-blue-200 text-blue-700';
+            } else {
+                divRes.className = 'mt-4 p-3 rounded-lg border flex justify-between items-center bg-emerald-50 border-emerald-200 text-emerald-700';
+            }
         }
-    }
 
-    // Llamar a calcularDiferencia al cargar la página por si acaso
-    document.addEventListener('DOMContentLoaded', () => {
-        calcularDiferencia();
-    });
-</script>
+        document.addEventListener('DOMContentLoaded', () => {
+            const inputUsd = document.getElementById('saldo_real_usd');
+            const inputBs = document.getElementById('saldo_real_bs');
+            if (inputUsd) inputUsd.addEventListener('input', calcularDiferencia);
+            if (inputBs) inputBs.addEventListener('input', calcularDiferencia);
+            calcularDiferencia();
+        });
+    </script>
 {% endif %}
 {% endblock %}

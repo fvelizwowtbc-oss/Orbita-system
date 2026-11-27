@@ -10,7 +10,7 @@ from ..models.suscripcion import Suscripcion
 from ..models.config import ConfigEmpresa
 from ..services.suscripciones import SuscripcionesService
 from ..utils.decorators import admin_required
-
+from ..utils.validators import validar_email
 
 admin_bp = Blueprint('admin', __name__)
 
@@ -19,31 +19,27 @@ admin_bp = Blueprint('admin', __name__)
 @login_required
 @admin_required
 def before_request():
+    # Los decoradores ya validan autenticación + rol admin
     pass
 
 
 @admin_bp.route('/dashboard')
 def dashboard():
-    from datetime import date
-    
-    # ✅ Solo usuarios principales (dueños de negocio, SIN vendedores)
     total_usuarios = Usuario.query.filter(
         Usuario.role == 'user',
         Usuario.es_vendedor.is_(False),
     ).count()
-    
-    # ✅ Total de vendedores en el sistema (solo para info)
+
     total_vendedores = Usuario.query.filter(
         Usuario.es_vendedor.is_(True),
         Usuario.activo.is_(True),
     ).count()
-    
+
     suscripciones_activas = Suscripcion.query.filter(
         Suscripcion.estado == 'activa',
         Suscripcion.fecha_fin >= date.today(),
     ).count()
 
-    # ✅ Usuarios recientes (SIN vendedores)
     usuarios_recientes = Usuario.query.filter(
         Usuario.role == 'user',
         Usuario.es_vendedor.is_(False),
@@ -60,8 +56,6 @@ def dashboard():
 
 @admin_bp.route('/usuarios')
 def usuarios():
-    # ✅ Solo usuarios principales (dueños de negocio)
-    # NO incluir vendedores (esos pertenecen al VIP)
     usuarios = Usuario.query.filter(
         Usuario.role == 'user',
         Usuario.es_vendedor.is_(False),
@@ -71,7 +65,6 @@ def usuarios():
 
 @admin_bp.route('/suscripciones')
 def suscripciones():
-    # JOIN entre Suscripcion y Usuario para traer nombre y email
     resultados = db.session.query(
         Suscripcion,
         Usuario.nombre.label('usuario_nombre'),
@@ -80,14 +73,14 @@ def suscripciones():
         Usuario, Suscripcion.usuario_id == Usuario.id
     ).filter(
         Usuario.role == 'user',
-        Usuario.es_vendedor.is_(False),  # ✅ excluir vendedores
+        Usuario.es_vendedor.is_(False),
     ).order_by(
         Suscripcion.creado_en.desc()
     ).all()
 
     suscripciones = []
     for s, nombre, email in resultados:
-        d = {
+        suscripciones.append({
             'id': s.id,
             'usuario_id': s.usuario_id,
             'plan': s.plan,
@@ -100,25 +93,24 @@ def suscripciones():
             'creado_en': s.creado_en.strftime('%d/%m/%Y') if s.creado_en else '',
             'usuario_nombre': nombre or 'Sin nombre',
             'usuario_email': email or 'Sin email',
-        }
-        suscripciones.append(d)
-
-    # Usuarios sin suscripcion activa
-    subquery = db.session.query(Suscripcion.usuario_id).filter(
-        Suscripcion.estado == 'activa',
-        Suscripcion.fecha_fin >= date.today(),
-    ).subquery()
+        })
 
     usuarios_sin = Usuario.query.filter(
         Usuario.activo.is_(True),
         Usuario.role == 'user',
-        Usuario.es_vendedor.is_(False),  # ✅ excluir vendedores
-        ~Usuario.id.in_(db.session.query(subquery.c.usuario_id)),
+        Usuario.es_vendedor.is_(False),
+        ~Usuario.id.in_(
+            db.session.query(Suscripcion.usuario_id).filter(
+                Suscripcion.estado == 'activa',
+                Suscripcion.fecha_fin >= date.today(),
+            )
+        ),
     ).order_by(Usuario.nombre).all()
 
     return render_template('admin/suscripciones.html',
                            suscripciones=suscripciones,
                            usuarios_sin_suscripcion=usuarios_sin)
+
 
 @admin_bp.route('/suscripciones/crear', methods=['POST'])
 def crear_suscripcion():
@@ -149,7 +141,7 @@ def cancelar_suscripcion(sid):
 def extender_suscripcion(sid):
     dias = request.form.get('dias_extra', 30, type=int)
     ok, err = SuscripcionesService.extender(sid, dias)
-    flash(f'Suscripción extendida {dias} dÍ­as.' if ok else err,
+    flash(f'Suscripción extendida {dias} días.' if ok else err,
           'success' if ok else 'danger')
     return redirect(url_for('admin.suscripciones'))
 
@@ -168,18 +160,26 @@ def configurar_empresa(uid):
         db.session.commit()
 
     if request.method == 'POST':
-        config.nombre = request.form.get('nombre', '').strip()
-        config.rif = request.form.get('rif', '').strip()
-        config.direccion = request.form.get('direccion', '').strip()
-        config.telefono = request.form.get('telefono', '').strip()
-        config.email = request.form.get('email', '').strip()
-        config.mensaje_factura = request.form.get('mensaje_factura', '').strip()
+        email = request.form.get('email', '').strip()[:120]
+        if email:
+            ok, msg = validar_email(email)
+            if not ok:
+                flash(f'Email inválido: {msg}', 'danger')
+                return redirect(url_for('admin.configurar_empresa', uid=uid))
+
+        config.nombre = request.form.get('nombre', '').strip()[:150]
+        config.rif = request.form.get('rif', '').strip()[:30]
+        config.direccion = request.form.get('direccion', '').strip()[:300]
+        config.telefono = request.form.get('telefono', '').strip()[:30]
+        config.email = email
+        config.mensaje_factura = request.form.get('mensaje_factura', '').strip()[:500]
         db.session.commit()
         flash('Configuración actualizada.', 'success')
         return redirect(url_for('admin.configurar_empresa', uid=uid))
 
     return render_template('admin/configurar_empresa.html',
                            usuario=usuario, config=config)
+
 
 @admin_bp.route('/suscripciones/<int:sid>/eliminar', methods=['POST'])
 def eliminar_suscripcion(sid):
@@ -188,7 +188,6 @@ def eliminar_suscripcion(sid):
         flash('Suscripción no encontrada', 'danger')
         return redirect(url_for('admin.suscripciones'))
 
-    # Solo permitir eliminar las canceladas
     if s.estado != 'cancelada':
         flash('Solo se pueden eliminar suscripciones canceladas.', 'warning')
         return redirect(url_for('admin.suscripciones'))
@@ -205,11 +204,11 @@ def activar_usuario(uid):
     if not usuario:
         flash('Usuario no encontrado', 'danger')
         return redirect(url_for('admin.usuarios'))
-        
+
     usuario.activo = True
     usuario.codigo_verificacion = None
     usuario.codigo_expira = None
     db.session.commit()
-    
+
     flash(f'Usuario {usuario.nombre} activado manualmente con éxito.', 'success')
     return redirect(url_for('admin.usuarios'))
