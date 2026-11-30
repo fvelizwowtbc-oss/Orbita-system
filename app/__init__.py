@@ -1,4 +1,4 @@
-﻿# app/__init__.py
+# app/__init__.py
 import os
 import logging
 from logging.handlers import RotatingFileHandler
@@ -138,6 +138,12 @@ def create_app(config_name='default'):
             
         return None
 
+    # ============================================================
+    # ✅ INICIAR EL PLANIFICADOR DE TAREAS (TASA AUTOMÁTICA)
+    # ============================================================
+    from scheduler import iniciar_scheduler
+    iniciar_scheduler(app)
+
     return app
 
 def _setup_logging(app):
@@ -174,8 +180,6 @@ def _register_blueprints(app):
     app.register_blueprint(vip_bp, url_prefix='/vip')
     app.register_blueprint(scanner_bp, url_prefix='/scanner')
     app.register_blueprint(api_bp, url_prefix='/api')
-
-
 
 
 # ============================================================
@@ -240,7 +244,7 @@ def _register_cli(app):
         """Inicializa la base de datos."""
         db.create_all()
         _seed_data()
-        print('âœ… Base de datos inicializada.')
+        print('✅ Base de datos inicializada.')
 
 
 def _seed_data():
